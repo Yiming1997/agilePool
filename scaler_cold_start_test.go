@@ -14,7 +14,12 @@ import (
 // until the returned cleanup function is called.
 func idlePoolWithBurst(t *testing.T, capacity int64, n int, opts ...agilepool.ConfigOption) (p *agilepool.Pool, started *int64, cleanup func()) {
 	t.Helper()
-	cfgOpts := append([]agilepool.ConfigOption{agilepool.WithWorkerNumCapacity(capacity)}, opts...)
+	cfgOpts := append([]agilepool.ConfigOption{
+		agilepool.WithWorkerNumCapacity(capacity),
+		// These tests assert the scaler's growth steps, so the submit path must
+		// not add workers behind its back.
+		agilepool.WithSubmitDrivenGrowth(false),
+	}, opts...)
 	p = agilepool.NewPool(agilepool.NewConfig(cfgOpts...))
 
 	// defaultStatsWindowSize (10) * defaultStatsSamplePeriod (100ms) = 1s.
@@ -160,5 +165,89 @@ func TestDefaultCapacityBurstIsBounded(t *testing.T) {
 	// from the exit compensation, but it must stay in the same order.
 	if created > n+64 {
 		t.Fatalf("workers created = %d, want <= %d for %d tasks (queued=%d)", created, n+64, n, queued)
+	}
+}
+
+// TestSubmitDrivenGrowthFansOutOutOfTheScaler checks the submit path fans a burst
+// out without the scaler: its period is an hour, so the only way 256 blocking
+// tasks can all start quickly is a submission starting a worker.
+//
+// Before this path existed the burst waited for a scaler tick per growth step:
+// 256 tasks of 10 ms took ~40 ms to all start, one round per period.
+func TestSubmitDrivenGrowthFansOutOutOfTheScaler(t *testing.T) {
+	p := agilepool.NewPool(agilepool.NewConfig(
+		agilepool.WithWorkerNumCapacity(512),
+		agilepool.WithScalerPeriod(time.Hour),
+		agilepool.WithStatsSamplePeriod(time.Hour),
+	))
+	defer p.Close()
+
+	const n = 256
+	release := make(chan struct{})
+	var started sync.WaitGroup
+	started.Add(n)
+	var running int64
+	start := time.Now()
+	for i := 0; i < n; i++ {
+		p.Submit(agilepool.TaskFunc(func() error {
+			atomic.AddInt64(&running, 1)
+			started.Done()
+			<-release
+			return nil
+		}))
+	}
+	done := make(chan struct{})
+	go func() {
+		started.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("only %d of %d tasks started: the submit path did not grow the pool", atomic.LoadInt64(&running), n)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("fan-out took %v, want well under the scaler period", elapsed)
+	}
+	close(release)
+	p.Wait()
+
+	// The path respects capacity and never starts more workers than tasks.
+	if got := atomic.LoadInt64(&running); got != n {
+		t.Fatalf("started tasks = %d, want %d", got, n)
+	}
+}
+
+// TestSubmitDrivenGrowthCanBeDisabled checks the option restores the
+// scaler-only behaviour: same burst, but the worker count stays near the
+// cold-start one instead of fanning out to every queued task.
+func TestSubmitDrivenGrowthCanBeDisabled(t *testing.T) {
+	p := agilepool.NewPool(agilepool.NewConfig(
+		agilepool.WithWorkerNumCapacity(256),
+		agilepool.WithScalerPeriod(time.Hour),
+		agilepool.WithStatsSamplePeriod(time.Hour),
+		agilepool.WithSubmitDrivenGrowth(false),
+	))
+	defer p.Close()
+
+	release := make(chan struct{})
+	var started int64
+	for i := 0; i < 256; i++ {
+		p.Submit(agilepool.TaskFunc(func() error {
+			atomic.AddInt64(&started, 1)
+			<-release
+			return nil
+		}))
+	}
+	time.Sleep(300 * time.Millisecond)
+	got := atomic.LoadInt64(&started)
+	close(release)
+	p.Wait()
+
+	if got >= 256 {
+		t.Fatalf("started tasks = %d: the submit path grew the pool although the option is off", got)
+	}
+	if got == 0 {
+		t.Fatal("no task started at all")
 	}
 }

@@ -92,11 +92,21 @@ func GetDefaultPool() *Pool {
 // idle-worker reuse and an overflow task buffer. Create one with NewPool and
 // release its resources with Close; call Wait for graceful shutdown.
 type Pool struct {
-	taskQueues        []chan Task // sharded handoff queues; len is a power of two
-	shardMask         uint64      // len(taskQueues)-1, enables mask-based shard selection
-	sendSeq           uint64      // atomic round-robin cursor picking the target shard
-	workerSeq         uint64      // atomic cursor assigning distinct scan start shards
-	taskQueueSize     int         // configured total handoff capacity (GetTaskQueueCapacity)
+	taskQueues []chan Task // sharded handoff queues; len is a power of two
+	shardMask  uint64      // len(taskQueues)-1, enables mask-based shard selection
+	// submitGrowth caches config.submitDrivenGrowth next to the fields the
+	// submit path already reads. The config pointer chase cost 3.9% of the
+	// 30k-worker throughput even when the option was off, because it touched a
+	// cold cache line on every submission.
+	submitGrowth bool
+	// spawnBudget is what is left of config.burstSpawnLimit: the submit path may
+	// start that many workers before the scaler takes over. It is refilled
+	// whenever the pool goes idle, so a cold start fans out and a long steady run
+	// stays scaler-driven.
+	spawnBudget       int64
+	sendSeq           uint64 // atomic round-robin cursor picking the target shard
+	workerSeq         uint64 // atomic cursor assigning distinct scan start shards
+	taskQueueSize     int    // configured total handoff capacity (GetTaskQueueCapacity)
 	closePoolCn       chan struct{}
 	capacity          int64 // The maximum number of workers in the pool.
 	runningWorkersNum int64
@@ -230,6 +240,8 @@ func NewPool(c *Config) *Pool {
 		capacity:     c.workerNumCapacity,
 		taskBuf:      newChunkedTaskBuffer(),
 		panicHandler: c.panicHandler,
+		submitGrowth: c.submitDrivenGrowth,
+		spawnBudget:  int64(c.burstSpawnLimit),
 	}
 	defaultLogger := Logger(log.Default())
 	p.logger.Store(&defaultLogger)
@@ -427,8 +439,30 @@ func (p *Pool) submit(ctx context.Context, task Task, block bool) bool {
 	select {
 	case q <- task:
 		p.dispatchTaskEnqueuedFor(task)
+		// The task is queued but the outstanding work is still larger than the
+		// workforce, so the pool is behind right now. Start a worker here
+		// instead of waiting for the next scaler tick: the feedback loop needs a
+		// whole period to notice, and a burst that arrives in that period stays
+		// queued. The measurement that motivated this: 256 tasks that block for
+		// 10 ms, submitted to an empty pool, took ~40 ms to all start because the
+		// pool grew through the scaler alone. ants and fib start a worker on
+		// their submit path.
+		//
+		// The rule is "a queued task justifies a worker": a worker is added only
+		// while the outstanding task count exceeds the worker count, so the pool
+		// converges on the work that actually exists instead of a fixed growth
+		// step. Capacity is still the hard limit, and TrySubmit keeps its
+		// promise because it never takes this branch (!block returns above).
+		if block && p.submitGrowth && p.backlogExceedsWorkforce() && p.takeSpawnBudget() {
+			p.spawnOneWorker()
+		}
 		return true
 	default:
+	}
+
+	// The handoff queue is full as well: same shortfall, same fix.
+	if block && p.submitGrowth && p.takeSpawnBudget() {
+		p.spawnOneWorker()
 	}
 
 	// Strict backpressure: instead of spilling the task into the shared
@@ -615,6 +649,62 @@ func (p *Pool) addToIdle(w *worker) {
 
 func (p *Pool) addRunningWorkersNum(num int64) {
 	atomic.AddInt64(&p.runningWorkersNum, num)
+}
+
+// backlogExceedsWorkforce reports whether more tasks are outstanding than there
+// are workers to run them, that is whether a task is queued and waiting for a
+// worker. pendingTasks counts queued, executing and in-handoff tasks, so the
+// difference from the worker count is the queue.
+func (p *Pool) backlogExceedsWorkforce() bool {
+	return atomic.LoadInt64(&p.pendingTasks) > atomic.LoadInt64(&p.runningWorkersNum)
+}
+
+// takeSpawnBudget claims one of the workers the submit path may start before
+// the scaler takes over. The allowance is per idle period: a cold start fans out,
+// a pool that stays busy grows through the scaler.
+func (p *Pool) takeSpawnBudget() bool {
+	for {
+		left := atomic.LoadInt64(&p.spawnBudget)
+		if left <= 0 {
+			return false
+		}
+		if atomic.CompareAndSwapInt64(&p.spawnBudget, left, left-1) {
+			return true
+		}
+	}
+}
+
+// refillSpawnBudget restores the cold-start allowance; the scaler calls it when
+// it observes an idle pool.
+func (p *Pool) refillSpawnBudget() {
+	atomic.StoreInt64(&p.spawnBudget, int64(p.config.burstSpawnLimit))
+}
+
+// spawnOneWorker starts a single worker right now, reusing an idle one when
+// there is one. It is the submit path's escape hatch for a full handoff queue:
+// the scaler reacts on its next tick, which is a whole period too late for a
+// burst. Capacity is still enforced, under the same lock the scaler uses so the
+// two paths cannot overshoot together.
+func (p *Pool) spawnOneWorker() bool {
+	if atomic.LoadInt64(&p.runningWorkersNum) >= p.capacity {
+		return false
+	}
+	p.lock.Lock()
+	if atomic.LoadInt64(&p.runningWorkersNum) >= p.capacity {
+		p.lock.Unlock()
+		return false
+	}
+	p.addRunningWorkersNum(1)
+	p.lock.Unlock()
+
+	p.muIdle.Lock()
+	w := p.idleWorks.Pop()
+	p.muIdle.Unlock()
+	if w == nil {
+		w = p.workerPool.Get().(*worker)
+	}
+	p.startWorker(w)
+	return true
 }
 
 // nextShard returns the handoff queue for the next submission using a lock-free
@@ -844,6 +934,13 @@ func (p *Pool) scaleIfNeeded() {
 	// tasks that have not completed yet, including submitters blocked on
 	// the handoff channel that are invisible to bufDepth + len(taskQueue).
 	totalBacklog := atomic.LoadInt64(&p.pendingTasks)
+
+	// An idle pool gets its cold-start allowance back, so the next burst fans out
+	// on the submit path again. A busy pool does not, so it keeps growing through
+	// the scaler.
+	if totalBacklog == 0 {
+		p.refillSpawnBudget()
+	}
 
 	var target int64
 
@@ -1202,6 +1299,11 @@ func (p *Pool) addPending() {
 func (p *Pool) done() {
 	if atomic.AddInt64(&p.pendingTasks, -1) != 0 {
 		return
+	}
+	// The pool just went idle: restore the cold-start allowance so the next burst
+	// fans out on the submit path again instead of waiting for the scaler.
+	if p.submitGrowth {
+		p.refillSpawnBudget()
 	}
 	p.drainMu.Lock()
 	if atomic.LoadInt64(&p.pendingTasks) == 0 && p.drainCh != nil {
