@@ -453,16 +453,16 @@ func (p *Pool) submit(ctx context.Context, task Task, block bool) bool {
 		// converges on the work that actually exists instead of a fixed growth
 		// step. Capacity is still the hard limit, and TrySubmit keeps its
 		// promise because it never takes this branch (!block returns above).
-		if block && p.submitGrowth && p.backlogExceedsWorkforce() && p.takeSpawnBudget() {
-			p.spawnOneWorker()
+		if block && p.submitGrowth && p.backlogExceedsWorkforce() {
+			p.tryBurstSpawn()
 		}
 		return true
 	default:
 	}
 
 	// The handoff queue is full as well: same shortfall, same fix.
-	if block && p.submitGrowth && p.takeSpawnBudget() {
-		p.spawnOneWorker()
+	if block && p.submitGrowth {
+		p.tryBurstSpawn()
 	}
 
 	// Strict backpressure: instead of spilling the task into the shared
@@ -659,6 +659,26 @@ func (p *Pool) backlogExceedsWorkforce() bool {
 	return atomic.LoadInt64(&p.pendingTasks) > atomic.LoadInt64(&p.runningWorkersNum)
 }
 
+// tryBurstSpawn is the submit path's only way to add a worker. It draws on the
+// cold-start allowance, so a burst fans out at once while a pool that stays busy
+// grows through the scaler.
+//
+// The allowance is checked here rather than at the call site: the limit belongs
+// to the operation, so a caller added later cannot bypass it by calling the raw
+// primitive.
+func (p *Pool) tryBurstSpawn() bool {
+	if !p.takeSpawnBudget() {
+		return false
+	}
+	if !p.startOneWorker() {
+		// Nothing was started (capacity reached), so the allowance is still
+		// there for the next submission.
+		atomic.AddInt64(&p.spawnBudget, 1)
+		return false
+	}
+	return true
+}
+
 // takeSpawnBudget claims one of the workers the submit path may start before
 // the scaler takes over. The allowance is per idle period: a cold start fans out,
 // a pool that stays busy grows through the scaler.
@@ -674,18 +694,17 @@ func (p *Pool) takeSpawnBudget() bool {
 	}
 }
 
-// refillSpawnBudget restores the cold-start allowance; the scaler calls it when
-// it observes an idle pool.
+// refillSpawnBudget restores the cold-start allowance; done calls it when the
+// pool drains.
 func (p *Pool) refillSpawnBudget() {
 	atomic.StoreInt64(&p.spawnBudget, int64(p.config.burstSpawnLimit))
 }
 
-// spawnOneWorker starts a single worker right now, reusing an idle one when
-// there is one. It is the submit path's escape hatch for a full handoff queue:
-// the scaler reacts on its next tick, which is a whole period too late for a
-// burst. Capacity is still enforced, under the same lock the scaler uses so the
-// two paths cannot overshoot together.
-func (p *Pool) spawnOneWorker() bool {
+// startOneWorker starts a single worker right now, reusing an idle one when
+// there is one. It enforces capacity but no policy: callers decide whether a
+// worker is warranted. Capacity is checked under the same lock the scaler uses so
+// the two paths cannot overshoot together.
+func (p *Pool) startOneWorker() bool {
 	if atomic.LoadInt64(&p.runningWorkersNum) >= p.capacity {
 		return false
 	}
