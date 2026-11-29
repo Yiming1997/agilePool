@@ -14,6 +14,7 @@ import (
 // re-deriving the pool's scaling formula from raw queue depth.
 func TestScalerTargetPublished(t *testing.T) {
 	p := NewPool(NewConfig(
+		WithSubmitDrivenGrowth(false),
 		WithWorkerNumCapacity(64),
 		WithTaskQueueSize(1024),
 	))
@@ -63,6 +64,7 @@ func TestScalerTargetPublished(t *testing.T) {
 // tasks, because a worker runs at most one task at a time.
 func TestScalerTargetNeverExceedsBacklog(t *testing.T) {
 	p := NewPool(NewConfig(
+		WithSubmitDrivenGrowth(false),
 		WithWorkerNumCapacity(1024),
 		WithTaskQueueSize(1024),
 	))
@@ -93,7 +95,8 @@ func TestScalerTargetNeverExceedsBacklog(t *testing.T) {
 func TestScalerTargetReflectsDemand(t *testing.T) {
 	measure := func(taskDelay time.Duration, tasks int) int64 {
 		p := NewPool(NewConfig(
-			WithWorkerNumCapacity(512),
+			WithSubmitDrivenGrowth(false),
+		WithWorkerNumCapacity(512),
 			WithTaskQueueSize(4096),
 		))
 		defer p.Close()
@@ -130,6 +133,7 @@ func TestScalerTargetReflectsDemand(t *testing.T) {
 // writing, so the race detector can confirm the publication is safe.
 func TestScalerTargetConcurrentRead(t *testing.T) {
 	p := NewPool(NewConfig(
+		WithSubmitDrivenGrowth(false),
 		WithWorkerNumCapacity(128),
 		WithTaskQueueSize(1024),
 	))

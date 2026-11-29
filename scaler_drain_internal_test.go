@@ -51,7 +51,8 @@ func TestDrainTargetScalesWithTheMeasuredServiceTime(t *testing.T) {
 		return NewPool(NewConfig(
 			WithScalerPeriod(time.Hour),
 			WithStatsSamplePeriod(time.Hour),
-			WithWorkerNumCapacity(100),
+			WithSubmitDrivenGrowth(false),
+		WithWorkerNumCapacity(100),
 			WithDrainHorizon(30*time.Millisecond),
 		))
 	}
@@ -94,6 +95,7 @@ func TestDrainTargetNeedsAServiceTimeMeasurement(t *testing.T) {
 	p := NewPool(NewConfig(
 		WithScalerPeriod(time.Hour),
 		WithStatsSamplePeriod(time.Hour),
+		WithSubmitDrivenGrowth(false),
 		WithWorkerNumCapacity(100),
 		WithDrainHorizon(30*time.Millisecond),
 	))
@@ -118,6 +120,7 @@ func TestDrainTargetDoesNotFeedBackOnItself(t *testing.T) {
 	p := NewPool(NewConfig(
 		WithScalerPeriod(time.Hour),
 		WithStatsSamplePeriod(time.Hour),
+		WithSubmitDrivenGrowth(false),
 		WithWorkerNumCapacity(1000),
 		WithDrainHorizon(30*time.Millisecond),
 	))

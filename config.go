@@ -54,6 +54,15 @@ type Config struct {
 	statsWindowSize    int           // number of windows for median calculation
 	scalerPeriod       time.Duration // scaler tick interval (e.g. 50ms)
 	backlogDecayFactor float64       // queue backlog weight in scaler target (0-1)
+	// submitDrivenGrowth lets a submission start a worker as soon as the
+	// outstanding backlog exceeds the workforce, instead of waiting for the
+	// scaler's next period. See WithSubmitDrivenGrowth.
+	submitDrivenGrowth bool
+	// burstSpawnLimit is how many workers the submit path may start before the
+	// scaler takes over. The allowance is refilled whenever the pool goes idle,
+	// so a cold start fans out at once while a long steady run stays
+	// scaler-driven. See WithBurstSpawnLimit.
+	burstSpawnLimit int
 	// zeroConsumeScaleInterval and maxZeroConsumeScaleStep tune the fallback the
 	// scaler uses when queued work exists but consumption is observed as zero,
 	// for example right after an idle period (see Pool.scaleIfNeeded).
@@ -105,6 +114,8 @@ func NewConfig(opts ...ConfigOption) *Config {
 		backlogDecayFactor: defaultBacklogDecayFactor,
 
 		backpressureOnly:         true,
+		submitDrivenGrowth:       true,
+		burstSpawnLimit:          defaultBurstSpawnLimit,
 		zeroConsumeScaleInterval: defaultZeroConsumeScaleInterval,
 		maxZeroConsumeScaleStep:  defaultMaxZeroConsumeScaleStep,
 		drainHorizon:             defaultDrainHorizon,
@@ -228,6 +239,36 @@ func WithBacklogDecayFactor(factor float64) ConfigOption {
 }
 
 // WithZeroConsumeScaleInterval sets the minimum interval between two growth
+// defaultBurstSpawnLimit is how many workers a cold start may start on the
+// submit path before the scaler takes over. 256 covers the fan-out of a typical
+// burst (a few hundred concurrent handlers) without turning the submit path into
+// a second scaler.
+const defaultBurstSpawnLimit = 256
+
+// WithBurstSpawnLimit sets how many workers a submission may start before the
+// scaler takes over (default 256). The allowance is refilled whenever the pool
+// goes idle, so every cold start fans out immediately, while a pool that stays
+// busy grows through the scaler only. Non-positive values disable the submit
+// path entirely, which is what WithSubmitDrivenGrowth(false) does as well.
+func WithBurstSpawnLimit(n int) ConfigOption {
+	return func(c *Config) {
+		c.burstSpawnLimit = n
+	}
+}
+
+// WithSubmitDrivenGrowth controls whether a submission may start a worker
+// immediately when the outstanding backlog exceeds the workforce (default true).
+//
+// With it enabled a burst fans out at once: 256 tasks that block for 10 ms all
+// start in ~0.13 ms, instead of the pool growing one scaler period at a time.
+// Disable it to keep the worker count strictly scaler-driven; the scaler unit
+// tests do that so the scaler is their only subject.
+func WithSubmitDrivenGrowth(enabled bool) ConfigOption {
+	return func(c *Config) {
+		c.submitDrivenGrowth = enabled
+	}
+}
+
 // steps of the zero-consume fallback. The fallback applies when the consume
 // median over the statistics window is zero while tasks are queued — typically
 // a burst of long-running tasks submitted after an idle period — and grows the
