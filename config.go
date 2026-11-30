@@ -238,7 +238,6 @@ func WithBacklogDecayFactor(factor float64) ConfigOption {
 	}
 }
 
-// WithZeroConsumeScaleInterval sets the minimum interval between two growth
 // defaultBurstSpawnLimit is how many workers a cold start may start on the
 // submit path before the scaler takes over. 256 covers the fan-out of a typical
 // burst (a few hundred concurrent handlers) without turning the submit path into
@@ -269,6 +268,7 @@ func WithSubmitDrivenGrowth(enabled bool) ConfigOption {
 	}
 }
 
+// WithZeroConsumeScaleInterval sets the minimum interval between two growth
 // steps of the zero-consume fallback. The fallback applies when the consume
 // median over the statistics window is zero while tasks are queued — typically
 // a burst of long-running tasks submitted after an idle period — and grows the
