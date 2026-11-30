@@ -17,18 +17,35 @@ func newLittleLawPool(t *testing.T) *Pool {
 }
 
 // TestLittleLawTargetTracksArrivalRate pins the formula: workers needed is the
-// arrival rate multiplied by the service time.
+// arrival rate multiplied by the service time, divided by target utilization.
 func TestLittleLawTargetTracksArrivalRate(t *testing.T) {
 	p := newLittleLawPool(t)
 
 	// submitMed counts submissions per statistics window (100 ms here), so 200
-	// per window is 2000 tasks/s. At 50 ms per task that needs 100 workers.
-	if got := p.littleLawTarget(200, 50*time.Millisecond, 0, 10000); got != 100 {
-		t.Fatalf("target = %d, want 100 (2000 tasks/s x 50ms)", got)
+	// per window is 2000 tasks/s. At 50 ms per task the raw λW is 100 workers;
+	// at the default 0.8 utilization the target is 125.
+	if got := p.littleLawTarget(200, 50*time.Millisecond, 0, 10000); got != 125 {
+		t.Fatalf("target = %d, want 125 (2000 tasks/s x 50ms / 0.8)", got)
 	}
 	// Same arrival, twice the service time, twice the workers.
-	if got := p.littleLawTarget(200, 100*time.Millisecond, 0, 10000); got != 200 {
-		t.Fatalf("target = %d, want 200", got)
+	if got := p.littleLawTarget(200, 100*time.Millisecond, 0, 10000); got != 250 {
+		t.Fatalf("target = %d, want 250", got)
+	}
+}
+
+// TestLittleLawTargetAppliesUtilization checks that target utilization is a
+// real headroom factor, not just a stored option.
+func TestLittleLawTargetAppliesUtilization(t *testing.T) {
+	p := NewPool(NewConfig(
+		WithLittleLawScaling(),
+		WithTargetUtilization(0.5),
+		WithStatsSamplePeriod(100*time.Millisecond),
+	))
+	defer p.Close()
+
+	// 2000 tasks/s x 50ms = 100; at 50% duty cycle the pool asks for 200.
+	if got := p.littleLawTarget(200, 50*time.Millisecond, 0, 10000); got != 200 {
+		t.Fatalf("target = %d, want 200 at 0.5 utilization", got)
 	}
 }
 
@@ -61,6 +78,11 @@ func TestLittleLawTargetColdStart(t *testing.T) {
 	if got := p.littleLawTarget(0, 0, 0, 777); got != 777 {
 		t.Fatalf("cold start target = %d, want 777", got)
 	}
+	// Already running but no measurement: still fall back to the backlog, not
+	// to the current worker count.
+	if got := p.littleLawTarget(0, 0, 5, 777); got != 777 {
+		t.Fatalf("unmeasured target = %d, want 777 (the backlog)", got)
+	}
 	// Idle pool, nothing queued: stay at zero rather than inventing workers.
 	if got := p.littleLawTarget(0, 0, 0, 0); got != 0 {
 		t.Fatalf("idle target = %d, want 0", got)
@@ -75,6 +97,20 @@ func TestLittleLawScalingModeIsOptIn(t *testing.T) {
 	}
 	if got := NewConfig(WithLittleLawScaling()).scalingMode; got != ScalingLittleLaw {
 		t.Fatalf("WithLittleLawScaling mode = %v, want ScalingLittleLaw", got)
+	}
+}
+
+func TestTargetUtilizationDefaultsAndValidation(t *testing.T) {
+	if got := NewConfig().targetUtilization; got != 0.8 {
+		t.Fatalf("default target utilization = %v, want 0.8", got)
+	}
+	if got := NewConfig(WithTargetUtilization(0.6)).targetUtilization; got != 0.6 {
+		t.Fatalf("target utilization = %v, want 0.6", got)
+	}
+	for _, invalid := range []float64{0, -0.5, 1.5} {
+		if got := NewConfig(WithTargetUtilization(invalid)).targetUtilization; got != 0.8 {
+			t.Fatalf("invalid utilization %v changed default to %v", invalid, got)
+		}
 	}
 }
 
@@ -112,10 +148,10 @@ func TestLittleLawScalingKeepsUpWithSteadyLoad(t *testing.T) {
 	}
 }
 
-// TestLittleLawBumpOnlyWhenSaturated pins the Little's law half of the hybrid:
-// the multiplicative bump applies while the pool is below its worker cap with
-// work waiting, so a rate-sized target can still climb to capacity; it stops at
-// capacity, where no more workers are useful.
+// TestLittleLawBumpGrowsTowardCapacity pins the saturation bump: with work
+// waiting it grows the target below capacity and also above capacity, so an
+// external autoscaler sees demand > capacity while the local target stays
+// clamped.
 func TestLittleLawBumpGrowsTowardCapacity(t *testing.T) {
 	p := NewPool(NewConfig(
 		WithLittleLawScaling(),
@@ -130,7 +166,7 @@ func TestLittleLawBumpGrowsTowardCapacity(t *testing.T) {
 	}{
 		{"below capacity", 50, 1000, 25},
 		{"at capacity, empty queue", 100, 0, 0},
-		{"at capacity with work waiting", 100, 50, 0},
+		{"at capacity with work waiting", 100, 50, 50},
 		{"minimum bump of one", 1, 10, 1},
 	}
 	for _, c := range cases {

@@ -34,6 +34,11 @@ type LockType int8
 // needs only 27.
 const defaultDrainHorizon = 15 * time.Millisecond
 
+// defaultTargetUtilization keeps Little's law from sizing the pool for a 100%
+// duty cycle. At exactly λW, any arrival or service-time variance creates a
+// standing queue; 0.8 leaves 20% headroom for that variance.
+const defaultTargetUtilization = 0.8
+
 // Supported lock implementations for the idle-worker container.
 const (
 	MutexLock LockType = iota // sync.Mutex (default, compatible with existing behavior)
@@ -78,9 +83,10 @@ type Config struct {
 	// WithOverflowBuffer clears it. See WithOverflowBuffer for the trade-off.
 	backpressureOnly bool
 	// scalingMode selects the formula the scaler uses to size the pool.
-	scalingMode  ScalingMode
-	drainHorizon time.Duration
-	panicHandler PanicHandler // custom task-panic handler (nil keeps default logging)
+	scalingMode       ScalingMode
+	targetUtilization float64
+	drainHorizon      time.Duration
+	panicHandler      PanicHandler // custom task-panic handler (nil keeps default logging)
 }
 
 // ConfigOption mutates a Config while NewConfig is building it.
@@ -120,6 +126,8 @@ func NewConfig(opts ...ConfigOption) *Config {
 		burstSpawnLimit:          defaultBurstSpawnLimit,
 		zeroConsumeScaleInterval: defaultZeroConsumeScaleInterval,
 		maxZeroConsumeScaleStep:  defaultMaxZeroConsumeScaleStep,
+		scalingMode:              ScalingBacklog,
+		targetUtilization:        defaultTargetUtilization,
 		drainHorizon:             defaultDrainHorizon,
 	}
 	for _, opt := range opts {
@@ -402,5 +410,19 @@ const (
 func WithLittleLawScaling() ConfigOption {
 	return func(c *Config) {
 		c.scalingMode = ScalingLittleLaw
+	}
+}
+
+// WithTargetUtilization sets the duty cycle Little's law targets, in (0, 1].
+// The raw Little's law result λW is the concurrency at 100% utilization, where
+// any variance produces a standing queue. A value of 0.8 asks for λW/0.8
+// workers, leaving 20% headroom. Non-positive or >1 values are ignored.
+//
+// This option only affects ScalingLittleLaw.
+func WithTargetUtilization(utilization float64) ConfigOption {
+	return func(c *Config) {
+		if utilization > 0 && utilization <= 1 {
+			c.targetUtilization = utilization
+		}
 	}
 }
