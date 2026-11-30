@@ -837,26 +837,33 @@ func (p *Pool) queuedTasks() int64 {
 
 // littleLawTarget implements Little's law for the pool's worker count:
 //
-//	target = ceil(arrivalRate × serviceTime)
+//	target = ceil(arrivalRate * serviceTime / targetUtilization)
 //
 // where arrivalRate is the submissions observed in the last statistics window,
-// scaled to per-second.
+// scaled to per-second. Dividing by targetUtilization leaves headroom: the raw
+// λW result is the concurrency at a 100% duty cycle, which is exactly where
+// arrival and service-time variance turns into a standing queue.
 func (p *Pool) littleLawTarget(submitMed float64, serviceTime time.Duration, running, backlog int64) int64 {
 	if serviceTime <= 0 || submitMed <= 0 {
-		if running == 0 && backlog > 0 {
-			// Cold start: nothing has finished, so there is no service time to
-			// multiply. Open the pool to the backlog and let the measurement
-			// take over on the next tick.
+		// Cold start / no measurement: Little's law has no W to multiply.
+		// Fall back to the outstanding backlog so a newly created or recently
+		// idle pool can still open workers; the normal measurement takes over
+		// on a later tick.
+		if backlog > running {
 			return backlog
 		}
-		// No measurement yet: keep what is running rather than shrinking.
 		return running
 	}
 	window := p.config.statsSamplePeriod.Seconds()
 	if window <= 0 {
 		return running
 	}
-	target := int64(math.Ceil(submitMed / window * serviceTime.Seconds()))
+	utilization := p.config.targetUtilization
+	if utilization <= 0 || utilization > 1 {
+		utilization = 1
+	}
+	raw := submitMed / window * serviceTime.Seconds()
+	target := int64(math.Ceil(raw / utilization))
 	if target < running {
 		// The pool never kills workers, so asking for fewer than are running
 		// would only stop growth for a tick.
@@ -865,19 +872,19 @@ func (p *Pool) littleLawTarget(submitMed float64, serviceTime time.Duration, run
 	return target
 }
 
-// littleLawBump returns how many extra workers to ask for while the pool sits
-// at its worker cap with work waiting. Little's law alone cannot see that: with
-// backpressure the pool only measures the arrival rate it accepts, so a
-// saturated pod and a correctly sized one report the same target. The bump is a
-// fraction of the current size so the pool climbs in a few ticks instead of
-// demanding enough workers to clear a backlog it cannot even see.
+// littleLawBump returns how many extra workers to ask for while Little's law
+// is at or above the worker cap with work waiting. Little's law alone cannot
+// see saturation: with backpressure it only measures the arrival rate it
+// accepts, so a saturated pod and a correctly sized one report the same target.
+// The bump is a fraction of the current size so an external autoscaler can keep
+// adding capacity until the queues drain.
 func (p *Pool) littleLawBump(running int64) int64 {
 	return p.littleLawBumpFor(running, p.queuedTasks())
 }
 
 // littleLawBumpFor is the pure form of littleLawBump, exposed for tests.
 func (p *Pool) littleLawBumpFor(running, queued int64) int64 {
-	if running >= p.capacity || queued <= 0 {
+	if running <= 0 || queued <= 0 {
 		return 0
 	}
 	return p.growthStep(running, 1)
