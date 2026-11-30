@@ -44,6 +44,7 @@ const (
 // the With* options; the zero value is not intended for direct use.
 type Config struct {
 	cleanPeriod        time.Duration
+	warmIdleWorkers    int
 	taskQueueSize      int64 // total capacity of the internal handoff queues
 	taskQueueShards    int   // number of handoff-queue shards; 0 = auto
 	workerNumCapacity  int64
@@ -103,6 +104,7 @@ type PanicHandler func(task Task, recovered any, stack []byte)
 func NewConfig(opts ...ConfigOption) *Config {
 	config := &Config{
 		cleanPeriod:        defaultCleanPeriod,
+		warmIdleWorkers:    defaultWarmIdleWorkers,
 		taskQueueSize:      defaultTaskQueueSize,
 		workerNumCapacity:  defaultMaxWorkerNumCapacity,
 		workMode:           defaultWorkMode,
@@ -133,6 +135,24 @@ func WithCleanPeriod(duration time.Duration) ConfigOption {
 		if duration > 0 {
 			c.cleanPeriod = duration
 		}
+	}
+}
+
+// defaultWarmIdleWorkers is the number of workers kept alive on a shared wake
+// channel when the handoff queues go empty. Workers beyond this allowance keep
+// the historical exit-and-recycle behavior, so a 30k pool does not retain 30k
+// parked goroutines unless the caller asks for it.
+const defaultWarmIdleWorkers = 256
+
+// WithWarmIdleWorkers keeps up to n goroutines parked on the pool's wake
+// channel instead of returning them to the idle object container. A parked
+// worker costs one goroutine stack (a few KiB), but it avoids the goroutine
+// start on the next task and removes the submit-to-start gap that a busy pool
+// sees when the queue goes empty between requests. Non-positive values disable
+// warm parking and restore the historical behavior.
+func WithWarmIdleWorkers(n int) ConfigOption {
+	return func(c *Config) {
+		c.warmIdleWorkers = n
 	}
 }
 

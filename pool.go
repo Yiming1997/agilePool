@@ -114,6 +114,8 @@ type Pool struct {
 	muIdle            sync.Locker // idle container lock: sync.Mutex for MutexLock, spin lock for SpinLock
 	workerPool        sync.Pool   // Worker object pool
 	idleWorks         idle.IdleContainer[*worker]
+	warmIdle          int64
+	warmCh            chan struct{}
 	config            *Config
 	lock              *sync.Mutex
 
@@ -280,6 +282,9 @@ func NewPool(c *Config) *Pool {
 	}
 
 	atomic.StoreInt64(&p.workerCreateCount, 0)
+	if c.warmIdleWorkers > 0 {
+		p.warmCh = make(chan struct{}, c.warmIdleWorkers)
+	}
 
 	p.submitWindow = newMedianWindow(c.statsWindowSize)
 	p.consumeWin = newMedianWindow(c.statsWindowSize)
@@ -427,6 +432,7 @@ func (p *Pool) submit(ctx context.Context, task Task, block bool) bool {
 		select {
 		case q <- task:
 			p.dispatchTaskEnqueuedFor(task)
+			p.signalWarm()
 			return true
 		default:
 			p.done()
@@ -439,6 +445,7 @@ func (p *Pool) submit(ctx context.Context, task Task, block bool) bool {
 	select {
 	case q <- task:
 		p.dispatchTaskEnqueuedFor(task)
+		p.signalWarm()
 		// The task is queued but the outstanding work is still larger than the
 		// workforce, so the pool is behind right now. Start a worker here
 		// instead of waiting for the next scaler tick: the feedback loop needs a
@@ -488,6 +495,7 @@ func (p *Pool) submit(ctx context.Context, task Task, block bool) bool {
 		case q <- task:
 			p.blockedSubmitters.Add(-1)
 			p.dispatchTaskEnqueuedFor(task)
+			p.signalWarm()
 			return true
 		case <-ctx.Done():
 			p.blockedSubmitters.Add(-1)
@@ -525,6 +533,7 @@ func (p *Pool) submit(ctx context.Context, task Task, block bool) bool {
 		select {
 		case q <- task:
 			p.dispatchTaskEnqueuedFor(task)
+			p.signalWarm()
 			return true
 		case <-ctx.Done():
 			p.done()
@@ -544,6 +553,7 @@ func (p *Pool) submit(ctx context.Context, task Task, block bool) bool {
 		// worker may already have consumed the task, so Enqueued can be
 		// observed after Started (and, rarely, after Completed).
 		p.dispatchTaskEnqueuedFor(task)
+		p.signalWarm()
 		return true
 	}
 }
@@ -645,6 +655,27 @@ func (p *Pool) addToIdle(w *worker) {
 	p.muIdle.Lock()
 	defer p.muIdle.Unlock()
 	p.idleWorks.Add(w)
+}
+
+// signalWarm wakes one worker parked on the shared warm channel. The channel
+// is buffered to the warm-worker limit, so a burst can wake several workers
+// without blocking the submit path; once the buffer is full every warm worker
+// is already awake or about to wake.
+func (p *Pool) signalWarm() {
+	if p.warmCh == nil {
+		return
+	}
+	// At high worker counts the active workers are already scanning the
+	// shards; a wake token per submission only adds channel traffic. Warm
+	// workers are the low/moderate-concurrency fast path, so only signal while
+	// the running set is still in the warm range.
+	if atomic.LoadInt64(&p.runningWorkersNum) > int64(p.config.warmIdleWorkers) {
+		return
+	}
+	select {
+	case p.warmCh <- struct{}{}:
+	default:
+	}
 }
 
 func (p *Pool) addRunningWorkersNum(num int64) {
@@ -846,7 +877,7 @@ func (p *Pool) littleLawBump(running int64) int64 {
 
 // littleLawBumpFor is the pure form of littleLawBump, exposed for tests.
 func (p *Pool) littleLawBumpFor(running, queued int64) int64 {
-	if running < p.capacity || queued <= 0 {
+	if running >= p.capacity || queued <= 0 {
 		return 0
 	}
 	return p.growthStep(running, 1)
@@ -1075,6 +1106,24 @@ func (p *Pool) scaleIfNeeded() {
 	// held a 30k-worker pool at ~600 workers and 55k tasks/s).
 	if floor := p.blockedFloor(running); floor > target {
 		target = floor
+	}
+
+	// Queue-pressure floor: a task waiting for a worker is a worker the pool
+	// is missing right now. The rate target is derived from the rate the pool
+	// already accepts, so by itself it can settle below capacity: with 256
+	// clients and 256 workers it asked for only 188 because the accepted rate
+	// was already throttled by that worker count. The backlog target likewise
+	// depends on the queue the workers have already drained into their handoff
+	// path. Add a bounded growth step while work is pending and the pool is
+	// below its hard ceiling, so the target reaches capacity instead of
+	// stabilizing at the current throughput.
+	if serviceTime > 0 && totalBacklog > running && running < p.capacity &&
+		running*2 >= p.capacity {
+		pending := totalBacklog - running
+		floor := running + p.growthStep(running, pending)
+		if floor > target {
+			target = floor
+		}
 	}
 
 	// A pool never needs more workers than there are pending tasks: a worker
@@ -1432,7 +1481,9 @@ func (p *Pool) GetTaskQueueCapacity() int {
 // actively processing tasks.
 func (p *Pool) GetIdleWorkerCount() int64 {
 	// Returns the current number of idle workers available for task assignment.
-	return p.idleWorks.Len()
+	// Warm workers are parked on the wake channel rather than in the idle
+	// object container, so count both.
+	return p.idleWorks.Len() + atomic.LoadInt64(&p.warmIdle)
 }
 
 // GetCapacity returns the maximum number of workers that the pool can
