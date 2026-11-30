@@ -210,17 +210,24 @@ per-pod concurrency budget obtains the desired pod count. The budget must stay b
 `GetCapacity()`, otherwise the summed value can never exceed the number of running pods and the
 workload never scales out.
 
-**If the demand feeds an autoscaler, enable Little's law sizing.** The default `ScalingBacklog`
-target grows with the queue depth, and the queue depth grows when the pool is undersized, so a
-single saturated pod reports a demand proportional to its own backlog: an autoscaler dividing that
-by a per-pod budget provisions far more pods than the arrival rate needs (measured: 16 pods for a
-load Little's law sizes at 3). `WithLittleLawScaling()` reports `arrivalRate × serviceTime` plus a
-saturation bump instead, so the same budget yields the right replica count:
+**The demand comes from Little's law by default.** `GetScalerDemand()` reports
+`arrivalRate × serviceTime / targetUtilization`, which contains no queue depth and no worker count,
+so a backlog that exists only because the pool is undersized cannot inflate it: an autoscaler
+dividing it by a per-pod budget gets the replica count the arrival rate needs (measured: 1 → 3 pods,
+where the backlog heuristics measured before reported 11.5–16 for a load Little's law sizes at 3).
+
+The backlog heuristics are still available with `WithBacklogScaling()` for a pool that must drain a
+queue as fast as possible rather than run at a steady duty cycle. Their target grows with the queue
+depth, so they should not feed an autoscaler:
 
 ```go
 pool := agilepool.NewPool(agilepool.NewConfig(
-    agilepool.WithWorkerNumCapacity(1000),
-    agilepool.WithLittleLawScaling(), // required when the demand drives replicas
+    agilepool.WithWorkerNumCapacity(1000), // Little's law is the default
+))
+
+// Opt back into the backlog heuristics:
+pool = agilepool.NewPool(agilepool.NewConfig(
+    agilepool.WithBacklogScaling(),
 ))
 ```
 

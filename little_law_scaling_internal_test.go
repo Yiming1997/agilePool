@@ -89,14 +89,30 @@ func TestLittleLawTargetColdStart(t *testing.T) {
 	}
 }
 
-// TestLittleLawScalingModeIsOptIn checks the default stays on the backlog
-// heuristics, so existing users are unaffected.
-func TestLittleLawScalingModeIsOptIn(t *testing.T) {
-	if got := NewConfig().scalingMode; got != ScalingBacklog {
-		t.Fatalf("default scaling mode = %v, want ScalingBacklog", got)
+// TestLittleLawScalingIsTheDefault pins the default mode and the way back to the
+// backlog heuristics.
+//
+// Little's law became the default because it is both the only mode whose demand
+// means something to an external autoscaler and the fastest of the two on
+// throughput-bound workloads (30k workers with 5 ms tasks: +5.7%, real pread IO:
+// +9.8%). Existing code that relied on the backlog heuristics keeps it with
+// WithBacklogScaling, and WithLittleLawScaling still resolves to the default.
+func TestLittleLawScalingIsTheDefault(t *testing.T) {
+	if got := NewConfig().scalingMode; got != ScalingLittleLaw {
+		t.Fatalf("default scaling mode = %v, want ScalingLittleLaw", got)
 	}
 	if got := NewConfig(WithLittleLawScaling()).scalingMode; got != ScalingLittleLaw {
 		t.Fatalf("WithLittleLawScaling mode = %v, want ScalingLittleLaw", got)
+	}
+	if got := NewConfig(WithBacklogScaling()).scalingMode; got != ScalingBacklog {
+		t.Fatalf("WithBacklogScaling mode = %v, want ScalingBacklog", got)
+	}
+	// The last option wins, so both directions are selectable at any point.
+	if got := NewConfig(WithBacklogScaling(), WithLittleLawScaling()).scalingMode; got != ScalingLittleLaw {
+		t.Fatalf("backlog then little law = %v, want ScalingLittleLaw", got)
+	}
+	if got := NewConfig(WithLittleLawScaling(), WithBacklogScaling()).scalingMode; got != ScalingBacklog {
+		t.Fatalf("little law then backlog = %v, want ScalingBacklog", got)
 	}
 }
 

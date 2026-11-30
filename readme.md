@@ -402,20 +402,28 @@ The pool already knows how many workers it wants. `GetScalerTarget()` and
 scaler reads it straight from the pod endpoints — no Prometheus server and no
 metrics adapter involved.
 
-> **Use `WithLittleLawScaling()` when the reported demand drives replicas.**
-> The default (`ScalingBacklog`) grows its target with the queue depth, and the
-> queue depth grows when the pool is undersized. A single saturated pod then
-> reports a demand proportional to its own backlog, so KEDA provisions far more
-> pods than the arrival rate needs: measured with a 100-worker pod and a
-> 100-worker budget, a load that Little's law sizes at 3 pods made one pod report
-> 11.5–16 pods. `WithLittleLawScaling()` reports `arrivalRate × serviceTime` plus
-> a saturating bump instead; the same cluster simulation climbs 1 → 3 pods
-> instead of 1 → 11.
+> **Little's law sizing is the default.** `GetScalerTarget()` and
+> `GetScalerDemand()` publish `arrivalRate × serviceTime / targetUtilization`,
+> which contains no queue depth and no worker count, so a backlog that exists
+> only because the pool is undersized cannot inflate it. KEDA can divide that
+> demand by a per-pod concurrency budget directly: measured with a 100-worker pod
+> and a 100-worker budget, a load Little's law sizes at 3 pods climbs 1 → 3,
+> where the backlog heuristics made a single saturated pod report 11.5–16 pods.
+>
+> The backlog heuristics stay available with `WithBacklogScaling()` for a pool
+> that must drain a queue as fast as possible rather than run at a steady duty
+> cycle. They grow the target with the queue depth, which is itself a function of
+> how few workers are running, so dividing that demand by a per-pod budget
+> over-provisions.
 >
 > ```go
 > pool := agilepool.NewPool(agilepool.NewConfig(
->     agilepool.WithWorkerNumCapacity(1000),
->     agilepool.WithLittleLawScaling(), // required when demand drives replicas
+>     agilepool.WithWorkerNumCapacity(1000), // Little's law is the default
+> ))
+>
+> // Opt back into the backlog heuristics:
+> pool = agilepool.NewPool(agilepool.NewConfig(
+>     agilepool.WithBacklogScaling(),
 > ))
 > ```
 
@@ -448,7 +456,7 @@ CPU budget for the task mix. With a budget equal to the capacity every pod runs
 at exactly its ceiling, so the deployment keeps one pod of headroom and never
 settles.
 
-With `WithLittleLawScaling()` the published demand is allowed to exceed the
+With Little's law sizing the published demand is allowed to exceed the
 worker capacity while the pod is saturated with work queued (`running +
 running/2`): that is the signal KEDA needs to add a replica. Without it, a
 saturated pod and a correctly sized pod report the same demand and the
