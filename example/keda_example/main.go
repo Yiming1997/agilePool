@@ -54,12 +54,11 @@ func main() {
 	pool := agilepool.NewPool(agilepool.NewConfig(
 		agilepool.WithWorkerNumCapacity(workers),
 		agilepool.WithTaskQueueSize(100000),
-		// The reported demand drives the replica count, so size the pool from
-		// Little's law (arrival rate x service time) instead of the backlog
-		// heuristics: the backlog target grows with the queue, which grows when
-		// the pool is undersized, so dividing it by the per-pod budget makes an
-		// autoscaler overshoot by several times.
-		agilepool.WithLittleLawScaling(),
+		// Little's law sizing (arrival rate x service time) is the default, and
+		// it is what the reported demand must come from when it drives the
+		// replica count: the backlog target grows with the queue, which grows
+		// when the pool is undersized, so dividing it by the per-pod budget
+		// makes an autoscaler overshoot by several times.
 	))
 	defer pool.Close()
 

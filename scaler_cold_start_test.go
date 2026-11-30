@@ -16,9 +16,11 @@ func idlePoolWithBurst(t *testing.T, capacity int64, n int, opts ...agilepool.Co
 	t.Helper()
 	cfgOpts := append([]agilepool.ConfigOption{
 		agilepool.WithWorkerNumCapacity(capacity),
-		// These tests assert the scaler's growth steps, so the submit path must
-		// not add workers behind its back.
+		// These tests assert the backlog scaler's growth steps, so the submit
+		// path must not add workers behind its back and the backlog heuristics
+		// must be the mode under test.
 		agilepool.WithSubmitDrivenGrowth(false),
+		agilepool.WithBacklogScaling(),
 	}, opts...)
 	p = agilepool.NewPool(agilepool.NewConfig(cfgOpts...))
 

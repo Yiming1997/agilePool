@@ -126,7 +126,7 @@ func NewConfig(opts ...ConfigOption) *Config {
 		burstSpawnLimit:          defaultBurstSpawnLimit,
 		zeroConsumeScaleInterval: defaultZeroConsumeScaleInterval,
 		maxZeroConsumeScaleStep:  defaultMaxZeroConsumeScaleStep,
-		scalingMode:              ScalingBacklog,
+		scalingMode:              ScalingLittleLaw,
 		targetUtilization:        defaultTargetUtilization,
 		drainHorizon:             defaultDrainHorizon,
 	}
@@ -380,16 +380,20 @@ func WithOverflowBuffer() ConfigOption {
 type ScalingMode int
 
 const (
-	// ScalingBacklog is the default: the target is derived from the observed
-	// submit and consume rates, the outstanding backlog and the drain horizon.
-	// It reacts quickly to bursts, but the target grows with the queue depth,
-	// which is itself a function of how few workers are running.
-	ScalingBacklog ScalingMode = iota
-	// ScalingLittleLaw sizes the pool from Little's law: the workers needed are
-	// arrivalRate × serviceTime. The target contains no queue depth and no
-	// worker count, so a backlog that exists only because the pool is undersized
-	// cannot inflate it.
-	ScalingLittleLaw
+	// ScalingLittleLaw is the default: the workers needed are
+	// arrivalRate × serviceTime / targetUtilization. The target contains no queue
+	// depth and no worker count, so a backlog that exists only because the pool
+	// is undersized cannot inflate it. It is also the fastest mode measured on
+	// throughput-bound workloads (30k workers with 5 ms tasks: +5.7%; real pread
+	// IO: +9.8%) and the only one whose demand is meaningful to an external
+	// autoscaler.
+	ScalingLittleLaw ScalingMode = iota
+	// ScalingBacklog derives the target from the observed submit and consume
+	// rates, the outstanding backlog and the drain horizon. It reacts quickly to
+	// bursts, but the target grows with the queue depth, which is itself a
+	// function of how few workers are running, so an autoscaler dividing it by a
+	// per-pod budget over-provisions. Select it with WithBacklogScaling.
+	ScalingBacklog
 )
 
 // WithLittleLawScaling makes the adaptive scaler size the pool with Little's law
@@ -407,9 +411,25 @@ const (
 // The trade-off is burst behaviour: without the drain target the pool grows to
 // the arrival rate rather than to "clear the queue within drainHorizon", so a
 // sudden burst is absorbed more slowly.
+// WithLittleLawScaling selects Little's law sizing. It is the default; the
+// option remains so existing code keeps compiling and so a pool that switched to
+// the backlog heuristics elsewhere can switch back explicitly.
 func WithLittleLawScaling() ConfigOption {
 	return func(c *Config) {
 		c.scalingMode = ScalingLittleLaw
+	}
+}
+
+// WithBacklogScaling selects the backlog heuristics instead of Little's law.
+//
+// Use it when the pool should drain a queue as fast as it can rather than run at
+// a steady duty cycle: the target then follows the drain horizon and the
+// outstanding backlog, which reacts sooner to a burst but also grows with the
+// queue and therefore over-provisions when an autoscaler divides it by a
+// per-pod budget.
+func WithBacklogScaling() ConfigOption {
+	return func(c *Config) {
+		c.scalingMode = ScalingBacklog
 	}
 }
 

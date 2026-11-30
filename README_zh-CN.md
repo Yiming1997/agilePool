@@ -390,18 +390,24 @@ queued 是并发环境下的队列占用快照，不能当作全部“尚未开�
 把这个决策发布出来，KEDA 内置的 `metrics-api` scaler 可以直接从各个 Pod 的
 端点读它——既不需要 Prometheus，也不需要自定义指标适配器。
 
-> **让 demand 驱动副本数时，必须启用 `WithLittleLawScaling()`。**
-> 默认的 `ScalingBacklog` 目标会随队列深度增长，而队列深度又随副本不足而增长，
-> 于是单个饱和 Pod 报出的 demand 与它自己的积压成正比，KEDA 会扩出远超到达率
-> 所需的 Pod：实测单 Pod（100 worker、预算 100）在 Little 定律只需要 3 个 Pod 的
-> 负载下，报出了 11.5–16 个 Pod。`WithLittleLawScaling()` 改为报
-> `到达率 × 服务时长` 再加一个饱和增量，同一套集群模拟下**从 1 个 Pod 爬到 3 个**，
-> 而不是冲到 11 个。
+> **默认就是 Little 定律定容。** `GetScalerTarget()` / `GetScalerDemand()` 报出
+> `到达率 × 服务时长 / 目标利用率`，其中既不含队列深度、也不含 worker 数，所以
+> "因为人不够而形成的积压"无法反过来抬高目标。KEDA 可以直接把它除以每 Pod 的
+> 并发预算：实测单 Pod（100 worker、预算 100）在 Little 定律只需要 3 个 Pod 的负载下
+> **从 1 爬到 3**，而用 backlog 启发式会报出 11.5–16 个 Pod。
+>
+> 需要"尽快清空队列"而不是"稳态按到达率运转"的池子，可以用
+> `WithBacklogScaling()` 切回 backlog 启发式；它会随队列深度增长目标，而队列深度
+> 又随副本不足而增长，因此不适合直接驱动扩缩容。
 >
 > ```go
 > pool := agilepool.NewPool(agilepool.NewConfig(
->     agilepool.WithWorkerNumCapacity(1000),
->     agilepool.WithLittleLawScaling(), // 让 demand 驱动副本时必须启用
+>     agilepool.WithWorkerNumCapacity(1000), // 默认即 Little 定律
+> ))
+>
+> // 切回 backlog 启发式：
+> pool = agilepool.NewPool(agilepool.NewConfig(
+>     agilepool.WithBacklogScaling(),
 > ))
 > ```
 
@@ -432,7 +438,7 @@ spec:
 能支撑的并发。如果 budget 等于上限，每个 Pod 都正好跑在上限上，部署会永远保留
 一个 Pod 的余量、无法收敛。
 
-启用 `WithLittleLawScaling()` 后，Pod 在「顶到上限且还有任务排队」时允许报出
+在 Little 定律模式下，Pod 在「顶到上限且还有任务排队」时允许报出
 超过 worker 上限的 demand（`running + running/2`）——这正是 KEDA 扩容所需的信号。
 没有它，一个饱和的 Pod 和一个大小正好的 Pod 报出同样的 demand，部署永远不会扩容。
 
