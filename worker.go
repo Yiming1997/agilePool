@@ -26,6 +26,7 @@ func newWorker(p *Pool) *worker {
 	return w
 }
 func (w *worker) run(task Task) {
+	p := w.pool
 	w.lastActiveAt = time.Now()
 	if task != nil {
 		w.runTask(task)
@@ -65,6 +66,27 @@ func (w *worker) run(task Task) {
 				}
 				continue
 			}
+		}
+
+		// Warm standby: keep a bounded number of goroutines alive and block
+		// them on the pool wake channel. The old path returned the goroutine
+		// and put only the worker object in the idle container; the next task
+		// then paid a fresh goroutine start before it could run. A warm worker
+		// stays counted as running (so capacity accounting is unchanged) and
+		// wakes on the next submission signal.
+		if p.config.warmIdleWorkers > 0 {
+			if atomic.AddInt64(&p.warmIdle, 1) <= int64(p.config.warmIdleWorkers) {
+				select {
+				case <-p.warmCh:
+					atomic.AddInt64(&p.warmIdle, -1)
+					continue
+				case <-p.closePoolCn:
+					atomic.AddInt64(&p.warmIdle, -1)
+					p.addRunningWorkersNum(-1)
+					return
+				}
+			}
+			atomic.AddInt64(&p.warmIdle, -1)
 		}
 
 		// Park: both the shards and the overflow buffer are empty. Decrement
