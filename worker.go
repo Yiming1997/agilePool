@@ -12,6 +12,9 @@ type worker struct {
 	// cursor is the shard index this worker starts scanning from. A per-worker
 	// start point spreads channel-lock pressure across the handoff shards.
 	cursor uint64
+	// samples counts completed tasks; service time is recorded on a small
+	// sample of them instead of every task.
+	samples uint64
 }
 
 // DatedTime returns the last-active timestamp of the worker.
@@ -27,7 +30,6 @@ func newWorker(p *Pool) *worker {
 }
 func (w *worker) run(task Task) {
 	p := w.pool
-	w.lastActiveAt = time.Now()
 	if task != nil {
 		w.runTask(task)
 	}
@@ -46,7 +48,6 @@ func (w *worker) run(task Task) {
 		// shard that has one, so a busy queue is served with a single channel
 		// lock while lock pressure is spread across all shards.
 		if t, ok := w.nextShardTask(); ok {
-			w.lastActiveAt = time.Now()
 			w.runTask(t)
 			continue
 		}
@@ -61,7 +62,6 @@ func (w *worker) run(task Task) {
 			n := w.pool.taskBuf.PopBatch(batch[:])
 			if n > 0 {
 				for i := 0; i < n; i++ {
-					w.lastActiveAt = time.Now()
 					w.runTask(batch[i])
 				}
 				continue
@@ -95,6 +95,7 @@ func (w *worker) run(task Task) {
 		// Do NOT also put w in workerPool.sync.Pool — see the note above.
 		w.pool.addRunningWorkersNum(-1)
 		atomic.AddInt64(&w.pool.exitCount, 1)
+		w.lastActiveAt = time.Now()
 		w.pool.addToIdle(w)
 		return
 	}
@@ -163,9 +164,13 @@ func (w *worker) runTask(task Task) {
 	// Measure the task itself, not the tick it happens to land in. The
 	// scaler uses this to size the pool from the queue depth, and an estimate
 	// derived from the tick aggregates reports the tick period whenever the
-	// pool has spare workers.
-	start := time.Now()
-	defer func() { w.pool.recordServiceTime(time.Since(start)) }()
+	// pool has spare workers. Sampling one in eight tasks removes seven
+	// time.Now calls per task while keeping the service-time ring fresh.
+	if w.samples&7 == 0 {
+		start := time.Now()
+		defer func() { w.pool.recordServiceTime(time.Since(start)) }()
+	}
+	w.samples++
 
 	task.process()
 }
