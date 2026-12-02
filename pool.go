@@ -462,7 +462,9 @@ func (p *Pool) submit(ctx context.Context, task Task, block bool) bool {
 		// converges on the work that actually exists instead of a fixed growth
 		// step. Capacity is still the hard limit, and TrySubmit keeps its
 		// promise because it never takes this branch (!block returns above).
-		if block && p.submitGrowth {
+		if block && p.submitGrowth &&
+			(atomic.LoadInt64(&p.warmIdle) == 0 ||
+				atomic.LoadInt64(&p.pendingTasks) > atomic.LoadInt64(&p.warmIdle)) {
 			p.tryBurstSpawn()
 		}
 		return true
