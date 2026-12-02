@@ -50,6 +50,7 @@ const (
 type Config struct {
 	cleanPeriod        time.Duration
 	warmIdleWorkers    int
+	warmIdleTimeout    time.Duration
 	taskQueueSize      int64 // total capacity of the internal handoff queues
 	taskQueueShards    int   // number of handoff-queue shards; 0 = auto
 	workerNumCapacity  int64
@@ -111,6 +112,7 @@ func NewConfig(opts ...ConfigOption) *Config {
 	config := &Config{
 		cleanPeriod:        defaultCleanPeriod,
 		warmIdleWorkers:    defaultWarmIdleWorkers,
+		warmIdleTimeout:    defaultWarmIdleTimeout,
 		taskQueueSize:      defaultTaskQueueSize,
 		workerNumCapacity:  defaultMaxWorkerNumCapacity,
 		workMode:           defaultWorkMode,
@@ -151,6 +153,21 @@ func WithCleanPeriod(duration time.Duration) ConfigOption {
 // the historical exit-and-recycle behavior, so a 30k pool does not retain 30k
 // parked goroutines unless the caller asks for it.
 const defaultWarmIdleWorkers = 256
+
+// defaultWarmIdleTimeout bounds how long a warm worker stays parked without
+// work. The old behavior kept it until Close; one second keeps the latency win
+// for bursty traffic while allowing an idle pod to release its goroutines.
+const defaultWarmIdleTimeout = time.Second
+
+// WithWarmIdleTimeout sets how long a warm worker waits for a new task before
+// exiting. Non-positive values are ignored.
+func WithWarmIdleTimeout(d time.Duration) ConfigOption {
+	return func(c *Config) {
+		if d > 0 {
+			c.warmIdleTimeout = d
+		}
+	}
+}
 
 // WithWarmIdleWorkers keeps up to n goroutines parked on the pool's wake
 // channel instead of returning them to the idle object container. A parked
