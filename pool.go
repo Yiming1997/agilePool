@@ -413,8 +413,10 @@ func (p *Pool) submit(ctx context.Context, task Task, block bool) bool {
 	}
 	atomic.AddInt64(&p.submitCount, 1)
 
-	// Cold start: if no goroutine is running, spawn one immediately.
-	if atomic.LoadInt64(&p.runningWorkersNum) == 0 {
+	// Cold start: if no goroutine is running, spawn one immediately. When
+	// submit-driven growth is active, the enqueue path below starts a worker
+	// for every submission (up to the burst allowance) instead.
+	if !(block && p.submitGrowth) && atomic.LoadInt64(&p.runningWorkersNum) == 0 {
 		if atomic.CompareAndSwapInt64(&p.runningWorkersNum, 0, 1) {
 			w := p.workerPool.Get().(*worker)
 			p.startWorker(w)
@@ -460,7 +462,9 @@ func (p *Pool) submit(ctx context.Context, task Task, block bool) bool {
 		// converges on the work that actually exists instead of a fixed growth
 		// step. Capacity is still the hard limit, and TrySubmit keeps its
 		// promise because it never takes this branch (!block returns above).
-		if block && p.submitGrowth && p.backlogExceedsWorkforce() {
+		if block && p.submitGrowth &&
+			(atomic.LoadInt64(&p.warmIdle) == 0 ||
+				atomic.LoadInt64(&p.pendingTasks) > atomic.LoadInt64(&p.warmIdle)) {
 			p.tryBurstSpawn()
 		}
 		return true

@@ -76,13 +76,34 @@ func (w *worker) run(task Task) {
 		// wakes on the next submission signal.
 		if p.config.warmIdleWorkers > 0 {
 			if atomic.AddInt64(&p.warmIdle, 1) <= int64(p.config.warmIdleWorkers) {
+				var timer *time.Timer
+				if p.config.warmIdleTimeout > 0 {
+					timer = time.NewTimer(p.config.warmIdleTimeout)
+				}
+				stopTimer := func() {
+					if timer != nil && !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
+					}
+				}
 				select {
 				case <-p.warmCh:
+					stopTimer()
 					atomic.AddInt64(&p.warmIdle, -1)
 					continue
 				case <-p.closePoolCn:
+					stopTimer()
 					atomic.AddInt64(&p.warmIdle, -1)
 					p.addRunningWorkersNum(-1)
+					return
+				case <-timer.C:
+					atomic.AddInt64(&p.warmIdle, -1)
+					p.addRunningWorkersNum(-1)
+					atomic.AddInt64(&p.exitCount, 1)
+					w.lastActiveAt = time.Now()
+					p.addToIdle(w)
 					return
 				}
 			}
