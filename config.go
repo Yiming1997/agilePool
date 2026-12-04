@@ -31,7 +31,7 @@ type LockType int8
 // the current backlog. It is a little over one scaler tick, so a pool that
 // measured a 1ms service time needs 40 000 * 1ms / 15ms = 2667 workers to
 // finish 40 000 queued tasks, while a pool that measured a 10us service time
-// needs only 27.
+// needs only 27. It is only consulted in ScalingBacklog mode.
 const defaultDrainHorizon = 15 * time.Millisecond
 
 // defaultTargetUtilization keeps Little's law from sizing the pool for a 100%
@@ -59,7 +59,7 @@ type Config struct {
 	lockType           LockType      // muIdle lock type: MutexLock or SpinLock
 	statsSamplePeriod  time.Duration // sampling interval for rate stats (e.g. 100ms)
 	statsWindowSize    int           // number of windows for median calculation
-	scalerPeriod       time.Duration // scaler tick interval (e.g. 50ms)
+	scalerPeriod       time.Duration // scaler tick interval (e.g. 10ms)
 	backlogDecayFactor float64       // queue backlog weight in scaler target (0-1)
 	// submitDrivenGrowth lets a submission start a worker as soon as the
 	// outstanding backlog exceeds the workforce, instead of waiting for the
@@ -75,19 +75,22 @@ type Config struct {
 	// for example right after an idle period (see Pool.scaleIfNeeded).
 	zeroConsumeScaleInterval time.Duration
 	maxZeroConsumeScaleStep  int64
-	// drainHorizon is the time the scaler aims to spend clearing the current
-	// backlog. The backlog-driven ramp-up target is
-	// ceil(queuedTasks * serviceTime / drainHorizon): the number of workers
-	// that can finish the queued work within the horizon.
 	// backpressureOnly is the default: a submission that finds the handoff
 	// queue full waits for room instead of spilling into the overflow buffer.
 	// WithOverflowBuffer clears it. See WithOverflowBuffer for the trade-off.
 	backpressureOnly bool
 	// scalingMode selects the formula the scaler uses to size the pool.
-	scalingMode       ScalingMode
+	scalingMode ScalingMode
+	// targetUtilization is the duty cycle Little's law sizes the pool for; it
+	// only applies to ScalingLittleLaw. See WithTargetUtilization.
 	targetUtilization float64
-	drainHorizon      time.Duration
-	panicHandler      PanicHandler // custom task-panic handler (nil keeps default logging)
+	// drainHorizon is the time the scaler aims to spend clearing the current
+	// backlog. The backlog-driven ramp-up target is
+	// ceil(queuedTasks * serviceTime / drainHorizon): the number of workers
+	// that can finish the queued work within the horizon. It only applies to
+	// ScalingBacklog. See WithDrainHorizon.
+	drainHorizon time.Duration
+	panicHandler PanicHandler // custom task-panic handler (nil keeps default logging)
 }
 
 // ConfigOption mutates a Config while NewConfig is building it.
@@ -181,9 +184,15 @@ func WithWarmIdleWorkers(n int) ConfigOption {
 	}
 }
 
-// WithTaskQueueSize sets the capacity of the internal handoff channel.
-// Tasks beyond this channel capacity are stored in the dynamic chunked buffer
-// according to the configured work mode and backpressure rules.
+// WithTaskQueueSize sets the total capacity of the internal handoff queues
+// (default 20000). The capacity is split across the shards chosen by
+// WithTaskQueueShards as ceil(size / shards) per shard, so the effective total
+// is never below size and can be slightly above it.
+//
+// What happens to a task that finds every shard full depends on the
+// backpressure rules: by default the submitter waits for room, with
+// WithOverflowBuffer the task is stored in the dynamic chunked buffer instead,
+// and WithBlockMode(NONBLOCK) rejects it.
 func WithTaskQueueSize(size int64) ConfigOption {
 	return func(c *Config) {
 		if size > 0 {
@@ -242,7 +251,9 @@ func WithStatsSamplePeriod(d time.Duration) ConfigOption {
 }
 
 // WithStatsWindowSize sets how many recent rate samples the scaler keeps in
-// its histograms. Non-positive values are ignored.
+// its median windows (default 10). It also sizes the service-time ring, so a
+// larger window keeps a longer service-time history. Non-positive values are
+// ignored.
 func WithStatsWindowSize(n int) ConfigOption {
 	return func(c *Config) {
 		if n > 0 {
@@ -274,7 +285,11 @@ func WithLockType(lockType LockType) ConfigOption {
 }
 
 // WithBacklogDecayFactor weights the queued backlog in the scaler's target
-// worker count. Valid values are in [0, 1]; anything else is ignored.
+// worker count: waiting tasks are treated as extra arrivals, multiplied by a
+// decay factor that rises from this value towards 1 as the backlog deepens.
+// Valid values are in [0, 1]; anything else is ignored.
+//
+// This option only affects ScalingBacklog.
 func WithBacklogDecayFactor(factor float64) ConfigOption {
 	return func(c *Config) {
 		if factor >= 0 && factor <= 1 {
@@ -360,6 +375,9 @@ func WithPanicHandler(handler PanicHandler) ConfigOption {
 // The target only applies once the pool has measured how long a task takes.
 // Before that the scaler falls back to the rate-based target.
 //
+// This option only affects ScalingBacklog; WithLittleLawScaling (the default)
+// sizes the pool from the arrival rate instead.
+//
 // Non-positive values are ignored.
 func WithDrainHorizon(d time.Duration) ConfigOption {
 	return func(c *Config) {
@@ -413,12 +431,16 @@ const (
 	ScalingBacklog
 )
 
-// WithLittleLawScaling makes the adaptive scaler size the pool with Little's law
-// (arrivalRate × serviceTime) instead of the backlog heuristics.
+// WithLittleLawScaling selects Little's law sizing, which is the default:
+//
+//	target = ceil(arrivalRate * serviceTime / targetUtilization)
+//
+// The target contains no queue depth and no worker count, so a backlog that
+// exists only because the pool is undersized cannot inflate it.
 //
 // The difference matters when an external autoscaler (KEDA, HPA) divides the
-// pool's demand by a per-pod concurrency budget. The default target answers "how
-// many workers would clear this queue within drainHorizon", so a single
+// pool's demand by a per-pod concurrency budget. The backlog heuristics answer
+// "how many workers would clear this queue within drainHorizon", so a single
 // saturated pod reports a demand proportional to its own queue and the
 // autoscaler provisions far more pods than the arrival rate needs (measured: 16
 // pods for a load Little's law sizes at 3). The Little's law target reports the
@@ -427,10 +449,13 @@ const (
 //
 // The trade-off is burst behaviour: without the drain target the pool grows to
 // the arrival rate rather than to "clear the queue within drainHorizon", so a
-// sudden burst is absorbed more slowly.
-// WithLittleLawScaling selects Little's law sizing. It is the default; the
-// option remains so existing code keeps compiling and so a pool that switched to
-// the backlog heuristics elsewhere can switch back explicitly.
+// sudden burst is absorbed more slowly. Use WithBacklogScaling when draining a
+// queue as fast as possible matters more than a stable replica count.
+//
+// On a default configuration the option changes nothing. It remains so existing
+// code keeps compiling and so a pool that switched to the backlog heuristics
+// elsewhere can switch back explicitly. See WithTargetUtilization for the
+// headroom term.
 func WithLittleLawScaling() ConfigOption {
 	return func(c *Config) {
 		c.scalingMode = ScalingLittleLaw

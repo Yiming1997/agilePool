@@ -1,6 +1,6 @@
 ---
 name: agilepool
-description: High-performance adaptive goroutine pool for Go (github.com/Yiming1997/agilePool/v2, Go 1.23.4) — Little's Law auto-scaling from sliding-window medians, sharded handoff queues plus a chunked overflow buffer, five idle-container backends (LinkedList/MinHeap/Slice/RingQueue/Treap), optional spinlock, retry with exponential backoff, context- and deadline-aware submission, panic handler and lifecycle hooks. Use when working in this codebase — adding features, fixing bugs, writing tests, reviewing changes, or answering questions about pool internals, configuration or API usage.
+description: High-performance adaptive goroutine pool for Go (github.com/Yiming1997/agilePool/v2, Go 1.23.4) — Little's Law auto-scaling from sliding-window medians, sharded handoff queues with strict backpressure plus an opt-in chunked overflow buffer, five idle-container backends (LinkedList/MinHeap/Slice/RingQueue/Treap), optional spinlock, retry with exponential backoff, context- and deadline-aware submission, panic handler and lifecycle hooks. Use when working in this codebase — adding features, fixing bugs, writing tests, reviewing changes, or answering questions about pool internals, configuration or API usage.
 ---
 
 # agilePool — Adaptive Goroutine Pool
@@ -10,19 +10,27 @@ description: High-performance adaptive goroutine pool for Go (github.com/Yiming1
 Package `agilepool` (`github.com/Yiming1997/agilePool/v2`, Go 1.23.4) is a goroutine pool that
 grows and shrinks itself from measured rates. Key traits, as implemented today:
 
-- **Adaptive scaling** — every `scalerPeriod` (10ms) the scaler computes
-  `rateTarget = submitMedian × runningAvg / consumeMedian` and
-  `drainTarget = ceil(queuedTasks × serviceTime / drainHorizon)`, takes the larger of the two,
-  boosts it with backlog weight, compensates for worker exits, and clamps it to `pendingTasks`
-  and `capacity`. The clamped result is published as `GetScalerTarget()`, so an external
-  autoscaler can consume the pool's own decision instead of re-deriving the formula.
-  The value from before the capacity clamp is published separately as `GetScalerDemand()`.
+- **Adaptive scaling** — every `scalerPeriod` (10ms) the scaler computes a target worker count,
+  compensates for worker exits, and clamps it to `pendingTasks` and `capacity`. The clamped result
+  is published as `GetScalerTarget()`, so an external autoscaler can consume the pool's own
+  decision instead of re-deriving the formula; the value from before the capacity clamp is
+  published separately as `GetScalerDemand()`. **Little's law is the default formula**
+  (`ceil(arrivalRate × serviceTime / targetUtilization)`, raised by a saturation bump while tasks
+  wait); `WithBacklogScaling()` selects the older
+  `max(submitMed × runningAvg / consumeMed, ceil(queuedTasks × serviceTime / drainHorizon))`.
 - **Sharded handoff queues** — the submit channel is split into a power-of-two number of shards
   (default: `min(GOMAXPROCS, 32)` once the handoff capacity is ≥ 1024) so producers and workers do not
   serialise on one channel lock.
-- **Chunked overflow buffer** — when every shard is full, tasks spool into a linked list of
-  fixed 4096-slot chunks, hard-capped at 100 000 tasks. Reaching the cap blocks the submitter
-  instead of growing memory further.
+- **Strict backpressure by default** — a submitter that finds every shard full waits for room.
+  `WithOverflowBuffer()` opts into the chunked overflow buffer instead: a linked list of fixed
+  4096-slot chunks, hard-capped at 100 000 tasks, where reaching the cap blocks the submitter
+  rather than growing memory further.
+- **Submit-driven burst spawn** — with `submitDrivenGrowth` (default on) a submission may start a
+  worker while the backlog exceeds the workforce, up to `burstSpawnLimit` (256) per idle period, so
+  a cold start fans out without waiting for the scaler.
+- **Warm standby workers** — up to `warmIdleWorkers` (256) goroutines stay parked on a shared wake
+  channel for `warmIdleTimeout` (1s) instead of being recycled, so the next task skips the
+  goroutine start.
 - **Five idle containers** — `LinkedListType` (default), `MinHeapType`, `SliceType`,
   `RingQueueType`, `TreapType`; `muIdle` can be a `sync.Mutex` or a three-phase spin lock.
 - **Task variants** — `TaskFunc`/`NewTask`, `TaskWithRetry` (exponential backoff),
@@ -66,8 +74,10 @@ background goroutines (`expiredWorkerCleaner`, `statsSampler`, `scaler`) in `New
 pool := agilepool.NewPool(config *Config)   // nil → NewConfig()
 ```
 
-`NewPool(nil)` uses defaults: unbounded workers (`math.MaxInt64`), 10 000 handoff slots,
-`BLOCK`, `LinkedListType`, `MutexLock`.
+`NewPool(nil)` uses defaults: unbounded workers (`math.MaxInt64`), 20 000 handoff slots in total,
+`BLOCK`, `LinkedListType`, `MutexLock`, strict backpressure, Little's law sizing,
+`submitDrivenGrowth` with a 256-worker burst allowance, and 256 warm standby workers with a 1s
+timeout.
 
 ### Task Interface and Types
 
@@ -111,13 +121,14 @@ ignores the returned error.
 | Method | Signature | Behavior |
 |--------|-----------|----------|
 | `Submit` | `(task Task)` | Fire-and-forget. Nil/typed-nil task is a no-op. Rejection is invisible. |
-| `TrySubmit` | `(task Task) bool` | Reports acceptance. Meaningful with `NONBLOCK`; in `BLOCK` it waits and returns `false` only when the pool is closed (or the task is nil). |
+| `TrySubmit` | `(task Task) bool` | Reports acceptance. It never waits, in any work mode: a task that cannot be queued immediately is rejected, so it is the admission gate for `NONBLOCK` and also returns `false` on a closed pool or a nil task. |
 | `SubmitCtx` | `(ctx context.Context, task Task)` | Wraps the task in a `contextTask`; `nil` ctx → `context.Background()`. Already-cancelled ctx → returns before submission (no hooks fire). |
 | `SubmitBefore` | `(task Task, timeout time.Duration)` | Start deadline, not an execution timeout: the task is skipped if a worker picks it up after the deadline. In `BLOCK` mode a submitter waiting on backpressure also gives up at the deadline. |
 
 `SubmitCtx` cancellation semantics, stage by stage:
 
-1. `ctx` already done at call time → task dropped, no hook is dispatched.
+1. `ctx` already done at call time → task dropped before submission: no `Submitted`/`Enqueued`
+   hook fires, but the optional `Rejected` hook does.
 2. `BLOCK` mode waiting for handoff space → `ctx.Done()` aborts the wait, task dropped.
 3. Queued but not started → the worker's `contextTask.process()` sees `ctx.Err() != nil` and skips
    execution (the `Started`/`Completed` hooks still fire, because `runTask` has already begun).
@@ -134,18 +145,24 @@ ignores the returned error.
 submit() → pendingTasks++ → closed? reject → submitCount++ → cold-start worker if running==0
   → Submitted hook
   → NONBLOCK: one non-blocking send to a shard; full → done(), false (NO overflow buffer)
-  → BLOCK:    non-blocking shard send; else PushAndForward into the chunked buffer
-              (which also tries to forward the buffer head to a shard, preserving FIFO)
-              buffer full (100 000) → block on shard send / ctx.Done / closePoolCn
+  → BLOCK:    non-blocking shard send; full →
+      default (backpressureOnly): block on shard send / ctx.Done / closePoolCn
+      WithOverflowBuffer:        PushAndForward into the chunked buffer (which also tries to
+                                 forward the buffer head to a shard, preserving FIFO);
+                                 buffer full (100 000) → block on shard send / ctx.Done / closePoolCn
 ```
 
 Consequences worth remembering:
 
 - `NONBLOCK` never touches the overflow buffer, so "queue full" means the handoff shards only.
-- `BLOCK` backpressure only becomes a real block at ~`taskQueueSize + 100 000` outstanding tasks.
+- With the default strict backpressure, `BLOCK` really blocks once `taskQueueSize` tasks are
+  outstanding. Only with `WithOverflowBuffer()` does the block move out to
+  ~`taskQueueSize + 100 000`.
 - The buffer cap (`maxChunkLen`) and chunk size (`taskChunkSize`) are compile-time constants.
 - A cold pool spawns one worker immediately on the first submit (the worker goroutine itself is
-  async); further growth is scaler-driven (10ms ticks), so bursts ramp up over a few ticks.
+  async). With `submitDrivenGrowth` (default) the submit path keeps starting workers while the
+  backlog exceeds the workforce, up to `burstSpawnLimit` (256) per idle period; beyond that,
+  growth is scaler-driven (10ms ticks).
 - `Submit`/`SubmitCtx` increment `submitCount` and dispatch `Submitted` before the enqueue
   attempt, so a submission later rejected in `NONBLOCK` mode still produces a `Submitted` event.
 
@@ -183,19 +200,22 @@ pool.Wait()          // waits for accepted work
 ### Query Methods
 
 ```go
-pool.GetRunningWorkersNum() int64   // workers currently in the run loop (excludes parked/idle)
+pool.GetRunningWorkersNum() int64   // workers counted as running (includes warm standby workers)
 pool.GetScalerTarget()       int64   // workers the adaptive scaler wants this pool to have
 pool.GetScalerDemand()       int64   // the same decision before the worker capacity clamp
 pool.GetWorkerCreateCount() int64   // lifetime allocations from sync.Pool.New (cumulative)
-pool.GetIdleWorkerCount()   int64   // workers parked in the idle container
+pool.GetIdleWorkerCount()   int64   // idle container + warm workers parked on the wake channel
 pool.GetTaskQueueLen()      int     // tasks in handoff shards only — excludes the chunked buffer
 pool.GetTaskQueueCapacity() int     // configured total handoff capacity (not per-shard)
+pool.GetQueuedTaskCount()   int64   // handoff shards + overflow buffer
+pool.GetPendingTaskCount()  int64   // queued + executing + submitters blocked on the handoff queue
 pool.GetCapacity()          int64   // configured worker ceiling
 agilepool.GetDefaultPool()  *Pool   // most recently created pool; nil once it is closed
 ```
 
-There is no exported getter for the overflow-buffer depth; if you need the true backlog, combine
-`GetTaskQueueLen()` with your own submit/complete accounting.
+`GetQueuedTaskCount()` is the work waiting for a worker and `GetPendingTaskCount()` everything
+unfinished, including submitters blocked on the handoff queue. There is no getter for the
+overflow-buffer depth alone; `GetQueuedTaskCount() - GetTaskQueueLen()` gives it.
 
 `GetScalerTarget()` is the scaler's own decision, published on every tick (including ticks that
 spawn nothing). It is the clamped target, so it never exceeds the outstanding backlog or
@@ -231,10 +251,10 @@ pool = agilepool.NewPool(agilepool.NewConfig(
 ))
 ```
 
-The bump deliberately lets the reported demand exceed the worker capacity while the pod is at its
-ceiling with work queued (`running + running/2`). That is what lets the autoscaler climb: without
-it a saturated pod and a correctly sized pod report the same demand, because with backpressure the
-pool only measures the arrival rate it accepts.
+While tasks are waiting for a worker, the bump raises the target to at least
+`running + max(running/2, 1)`, which is what lets a saturated pod report a demand above its worker
+capacity and the autoscaler climb. Without it a saturated pod and a correctly sized pod report the
+same demand, because with backpressure the pool only measures the arrival rate it accepts.
 
 
 ### Logger and PanicHandler
@@ -313,19 +333,26 @@ setting that appears not to work should be checked against the accepted range.
 | Option | Default | Meaning and accepted values |
 |--------|---------|-----------------------------|
 | `WithCleanPeriod(d time.Duration)` | `500ms` | How often the idle cleaner scans for expired workers. `<= 0` ignored. Does **not** control the expiry age — that is hard-coded to 1s. |
-| `WithTaskQueueSize(n int64)` | `10000` | Total capacity of the sharded handoff channel. Split as `ceil(n/shards)` per shard, so the effective total is ≥ n. `<= 0` ignored. |
+| `WithTaskQueueSize(n int64)` | `20000` | Total capacity of the sharded handoff channel. Split as `ceil(n/shards)` per shard, so the effective total is ≥ n. `<= 0` ignored. |
 | `WithTaskQueueShards(n int)` | `0` = auto | Shard count, rounded up to a power of two and never above `taskQueueSize`. `<= 0` → auto: 1 shard if `taskQueueSize < 1024`, else `min(GOMAXPROCS, 32)`. |
 | `WithWorkerNumCapacity(n int64)` | `math.MaxInt64` | Hard ceiling on concurrently running workers. `<= 0` ignored. Set it in production. |
 | `WithBlockMode(m WorkMode)` | `BLOCK` | `BLOCK` or `NONBLOCK`; any other value behaves like `BLOCK`. |
+| `WithOverflowBuffer()` | off | Spill tasks that find every shard full into the chunked buffer instead of blocking the submitter. |
 | `WithIdleContainerType(t IdleContainerType)` | `LinkedListType` | Unknown values fall back to `LinkedListType`. |
 | `WithLockType(t LockType)` | `MutexLock` | `MutexLock` or `SpinLock` for `muIdle`. |
+| `WithWarmIdleWorkers(n int)` | `256` | Workers kept parked on the shared wake channel. `<= 0` disables warm parking. |
+| `WithWarmIdleTimeout(d time.Duration)` | `1s` | How long a warm worker waits for work before exiting. `<= 0` ignored. |
+| `WithSubmitDrivenGrowth(enabled bool)` | `true` | Whether a submission may start a worker while the backlog exceeds the workforce. |
+| `WithBurstSpawnLimit(n int)` | `256` | Workers the submit path may start per idle period before the scaler takes over. `<= 0` disables the submit path. |
 | `WithStatsSamplePeriod(d time.Duration)` | `100ms` | Interval at which submit/consume/exit counters are sampled into the rate windows. `<= 0` ignored. |
-| `WithStatsWindowSize(n int)` | `10` | Number of samples retained per rate window (median horizon). `<= 0` ignored. |
+| `WithStatsWindowSize(n int)` | `10` | Number of samples retained per rate window (median horizon); also the size of the service-time ring. `<= 0` ignored. |
 | `WithScalerPeriod(d time.Duration)` | `10ms` | Scaler decision tick. `<= 0` ignored. |
-| `WithBacklogDecayFactor(f float64)` | `0.3` | Backlog weight in the scaling target, `[0, 1]`; outside that range ignored. Higher = more aggressive. |
+| `WithLittleLawScaling()` / `WithBacklogScaling()` | Little's law | Selects the scaling formula. `WithLittleLawScaling()` is the default and changes nothing on a default config. |
+| `WithTargetUtilization(f float64)` | `0.8` | Duty cycle Little's law targets, `(0, 1]`; outside that range ignored. Little's law mode only. |
+| `WithBacklogDecayFactor(f float64)` | `0.3` | Backlog weight in the scaling target, `[0, 1]`; outside that range ignored. Higher = more aggressive. Backlog mode only. |
 | `WithZeroConsumeScaleInterval(d time.Duration)` | `100ms` | Minimum gap between two growth steps of the zero-consume fallback. `<= 0` ignored. |
 | `WithMaxZeroConsumeScaleStep(n int64)` | `64` | Workers a single zero-consume growth step may add. `<= 0` ignored. |
-| `WithDrainHorizon(d time.Duration)` | `15ms` | Time the scaler aims to spend clearing the current backlog; drives the backlog-driven ramp-up target `ceil(queuedTasks * serviceTime / drainHorizon)`. `<= 0` ignored. |
+| `WithDrainHorizon(d time.Duration)` | `15ms` | Time the scaler aims to spend clearing the current backlog; drives the backlog-driven ramp-up target `ceil(queuedTasks * serviceTime / drainHorizon)`. `<= 0` ignored. Backlog mode only. |
 | `WithPanicHandler(h PanicHandler)` | `nil` | `func(task Task, recovered any, stack []byte)`; `nil` keeps logging. |
 
 Hard-coded constants (not configurable): overflow buffer cap `maxChunkLen = 100 000`,
@@ -334,9 +361,10 @@ chunk size `taskChunkSize = 4096`, idle expiry `1s`, ring-queue initial capacity
 
 ### WorkMode
 
-- **BLOCK** (default): `Submit` waits for handoff space; if the shards are full the task goes to
-  the chunked buffer; only when the buffer is also full does it block. Submitters blocked here
-  are woken by `Close` and their task is dropped.
+- **BLOCK** (default): `Submit` waits for handoff space. With the default strict backpressure a
+  full shard queue blocks the submitter until there is room, `ctx` is cancelled or `Close` releases
+  it (the task is then dropped). With `WithOverflowBuffer()` the task goes to the chunked buffer
+  instead, and only blocks once that buffer is full as well.
 - **NONBLOCK**: one non-blocking shard send; on failure the task is rejected immediately and the
   overflow buffer is not used. `Submit` drops silently — use `TrySubmit` to observe the rejection.
 
@@ -451,8 +479,9 @@ pool.Submit(&agilepool.TaskWithRetry{
    the 100 000-slot chunked buffer is BLOCK-only.
 6. **Relying on `Submit` to report failure** — it returns nothing. Use `TrySubmit`, or inspect
    `GetTaskQueueLen`/your own metrics. After `Close`, every submission is silently dropped.
-7. **`GetTaskQueueLen()` as total backlog** — it excludes the chunked buffer; it is only the
-   handoff shards.
+7. **`GetTaskQueueLen()` as total backlog** — it is only the handoff shards. Use
+   `GetQueuedTaskCount()` for shards plus buffer, and `GetPendingTaskCount()` for everything
+   unfinished, including submitters blocked on the handoff queue.
 8. **Forgetting `WithWorkerNumCapacity`** — the default is `math.MaxInt64`; peak worker count is
    then bounded only by `pendingTasks`.
 9. **`TaskWithRetry` for latency-sensitive work** — retries sleep inside the worker, holding the
@@ -489,9 +518,11 @@ File map (all paths relative to the repository root):
   `scaleIfNeeded`, rate sampling, hook dispatch, getters.
 - **`config.go`** — `Config` and every `With*` option; re-exports the idle-container constants.
 - **`task.go`** — `Task` interface, `TaskFunc`, `TaskWithRetry`, default backoff strategy.
-- **`worker.go`** — `worker` state (`lastActiveAt`, per-worker shard `cursor`) and the run loop:
-  scan shards from the cursor → batch-pop up to 8 tasks from the overflow buffer → park
-  (`runningWorkersNum--`, `exitCount++`, push self into the idle container, return).
+- **`worker.go`** — `worker` state (`lastActiveAt`, per-worker shard `cursor`, service-time sample
+  counter) and the run loop: scan shards from the cursor → batch-pop up to 8 tasks from the
+  overflow buffer (skipped under strict backpressure) → warm standby on `warmCh` while the
+  allowance allows → park (`runningWorkersNum--`, `exitCount++`, push self into the idle container,
+  return).
 - **`task_buffer.go`** — `chunkedTaskBuffer`: 4096-slot chunks, `PushAndForward` (push tail, then
   try to forward the head to a shard while holding `taskMu`), `PopBatch`, chunk recycling.
 - **`histogram.go`** — `medianWindow`: keeps the last n exact samples of a counter and returns their
@@ -502,7 +533,9 @@ File map (all paths relative to the repository root):
   growing entirely on TCP workloads).
 - **`spinlock.go`** — three-phase spin lock implementing `sync.Locker`; `NewSpinLock` is exported.
 - **`hook.go`** — `Hooks` interface and the `TaskHook`/`TaskCompleteHook`/`PoolHook` types.
-- **`hook/hook.go`** — static dispatcher (`hook.NewHooks`), mutex-guarded registration.
+- **`hook/hook.go`** — static dispatcher (`hook.NewHooks`). Registration is mutex-guarded, but the
+  `Dispatch*` methods read the callback slices without that lock, so register everything before
+  publishing the dispatcher.
 - **`hook/dynamic/dynamic.go`** — snapshot dispatcher safe for concurrent registration.
 - **`stack_trace.go`** — `Stack(skip)`; opens and scans source files, so never call it on a hot path.
 - **`internal/idle/`** — `idle.go` (interface + enum), `linkedlist.go`, `heap.go`, `slice.go`,
@@ -539,14 +572,18 @@ File map (all paths relative to the repository root):
   records the consume delta and the running worker count; medians are read under the same mutex.
   `consumeCount` is monotonic (each reader keeps its own baseline) because the scaler also reads
   it. Adding a counter means updating sampling, the rate windows and `getMedianRates`.
-- **Two targets, not one** — `rateTarget = submitMed * runningAvg / consumeMed` only moves once
-  per statistics window, so a cold pool that receives a burst stays at one worker for a whole
-  window and then grows one bounded step per window; under IO workloads the burst is over before
-  the target reacts and the throughput is lost. `drainTarget = ceil(queuedTasks * serviceTime /
-  drainHorizon)` closes that gap: the service time is measured per task (`measureServiceTime`),
-  so it is available as soon as one task returns and describes the workload rather than the
-  queue depth. The final target is `max(rateTarget, drainTarget)`, still clamped by
-  `pendingTasks` and `capacity`.
+- **One formula per mode** — in the default `ScalingLittleLaw` mode the target comes from
+  `littleLawTarget` (`ceil(arrivalRate × serviceTime / targetUtilization)`), raised by
+  `littleLawBump` while tasks wait and floored by `blockedFloor`; the rate, backlog-weighted and
+  drain targets are still computed in `scaleIfNeeded` but overwritten, so they do not move a
+  default pool. In `ScalingBacklog` mode those three decide the size instead:
+  `rateTarget = submitMed * runningAvg / consumeMed` only moves once per statistics window, so a
+  cold pool that receives a burst stays at one worker for a whole window and then grows one bounded
+  step per window; under IO workloads the burst is over before the target reacts and the throughput
+  is lost. `drainTarget = ceil(queuedTasks * serviceTime / drainHorizon)` closes that gap: the
+  service time is measured per task (`measureServiceTime`), so it is available as soon as one task
+  returns and describes the workload rather than the queue depth. Either way the final target is
+  clamped by `pendingTasks` and `capacity`.
 - **Service time is measured per task** — a worker records how long the task took into a
   lock-free ring (`serviceDurations`); the scaler reads the ring and takes the median. The
   earlier estimate derived it from the tick aggregates (`elapsed * running / done`), which only

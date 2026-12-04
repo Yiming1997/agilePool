@@ -182,11 +182,12 @@ func (w *worker) runTask(task Task) {
 		h.DispatchTaskStarted(hookCtx)
 	})
 
-	// Measure the task itself, not the tick it happens to land in. The
-	// scaler uses this to size the pool from the queue depth, and an estimate
-	// derived from the tick aggregates reports the tick period whenever the
-	// pool has spare workers. Sampling one in eight tasks removes seven
-	// time.Now calls per task while keeping the service-time ring fresh.
+	// Measure the task itself, not the tick it happens to land in. The scaler
+	// multiplies this by the arrival rate (Little's law) or by the queue depth
+	// (backlog mode), and an estimate derived from the tick aggregates reports
+	// the tick period whenever the pool has spare workers. Sampling one in eight
+	// tasks removes seven time.Now calls per task while keeping the service-time
+	// ring fresh.
 	if w.samples&7 == 0 {
 		start := time.Now()
 		defer func() { w.pool.recordServiceTime(time.Since(start)) }()

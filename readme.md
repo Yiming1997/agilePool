@@ -19,15 +19,18 @@
 
 [简体中文](README_zh-CN.md)
 
-`agilePool` is a high-performance goroutine pool for Go. It features **adaptive worker scaling** driven by sliding-window rate statistics, bounded concurrency, idle worker reuse, unbounded task buffering with backpressure, retryable tasks, and graceful shutdown — ideal for applications submitting millions of small asynchronous jobs without unbounded goroutine growth.
+`agilePool` is a high-performance goroutine pool for Go. It features **adaptive worker scaling** driven by sliding-window rate statistics, bounded concurrency, idle worker reuse, a sharded handoff queue with strict backpressure (plus an optional overflow buffer), retryable tasks, and graceful shutdown — ideal for applications submitting millions of small asynchronous jobs without unbounded goroutine growth.
 
 ## Features
 
-- **Adaptive scaler** — exact median rate tracking plus a service-time-aware backlog target automatically adjust the worker count to match submission load, with configurable backlog decay for burst handling.
+- **Adaptive scaler** — sizes the pool from sliding-window medians and a measured per-task service time. **Little's law is the default** (`arrivalRate × serviceTime / targetUtilization`); `WithBacklogScaling()` opts into the backlog heuristics that aim to clear a queue within `drainHorizon`.
 - **Bounded workers** with configurable capacity (`WithWorkerNumCapacity`).
-- **Unbounded task buffering** — small internal handoff channel + chunked linked-list buffer with backpressure (`maxChunkLen`).
+- **Sharded handoff queue** — the submit channel is split into a power-of-two number of shards, so producers and workers do not serialise on a single channel lock.
+- **Strict backpressure by default** — a submitter that finds the queue full waits for room; `WithOverflowBuffer` routes the task into a chunked linked-list buffer (hard-capped at `maxChunkLen`) instead.
 - **Blocking & non-blocking** submit modes.
-- **Automatic idle worker cleanup** — background cleaner purges idle workers that exceed the idle timeout.
+- **Submit-driven burst spawn** — a cold pool fans out on the submit path (up to `burstSpawnLimit` workers) instead of growing one scaler tick at a time.
+- **Warm standby workers** — up to `warmIdleWorkers` goroutines stay parked on a wake channel, so the next task does not pay a goroutine start.
+- **Automatic idle worker cleanup** — background cleaner purges idle workers that have been idle for more than a fixed 1s.
 - **Pluggable idle containers** — LinkedList (FIFO), MinHeap (LRU), Treap (LRU), Slice (FIFO), RingQueue (circular buffer, O(1) Pop).
 - **Retryable tasks** with exponential backoff (default) or custom backoff strategy.
 - **Context-aware submission** — `SubmitCtx` supports cancellation before and after queueing.
@@ -35,6 +38,7 @@
 - **Graceful shutdown** — `Wait` blocks until all in-flight tasks complete; `Close` stops new submissions.
 - **Custom logger** — plug any `Printf`/`Println` implementation (e.g. `zap.SugaredLogger`).
 - **Lifecycle hooks** — `hook.NewHooks()` dispatches Submitted / Enqueued / Started / Completed / PoolClosed callbacks, with an optional Rejected extension; panicking callbacks are isolated and logged.
+- **Prometheus metrics** — the optional `metrics` package exposes thirteen pool statistics in text format 0.0.4, including the scaler's own target and demand.
 
 ## Installation
 
@@ -88,20 +92,32 @@ defer pool.Close()
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `WithCleanPeriod` | `500ms` | How often the background cleaner purges expired idle workers. |
-| `WithWorkerNumCapacity` | `math.MaxInt64` | Maximum number of running workers. |
-| `WithBlockMode` | `BLOCK` | `BLOCK` queues tasks; `NONBLOCK` drops submissions when full. |
+| `WithWorkerNumCapacity` | `math.MaxInt64` | Maximum number of running workers. Set it in production. |
+| `WithTaskQueueSize` | `20000` | Total capacity of the internal handoff queues, split as `ceil(size / shards)` per shard. |
+| `WithTaskQueueShards` | auto | Number of handoff shards, rounded up to a power of two. `<= 0` picks 1 shard below 1024 slots, otherwise `min(GOMAXPROCS, 32)`. |
+| `WithBlockMode` | `BLOCK` | `BLOCK` queues tasks; `NONBLOCK` rejects submissions when the shards are full. |
+| `WithOverflowBuffer` | off | Route submissions that find the queue full into the chunked buffer instead of making the submitter wait. |
 | `WithIdleContainerType` | `LinkedListType` | Data structure for idle workers (see [Idle Worker Containers](#idle-worker-containers)). |
+| `WithLockType` | `MutexLock` | Lock guarding the idle container: `MutexLock` (`sync.Mutex`) or `SpinLock`. |
+| `WithCleanPeriod` | `500ms` | How often the background cleaner scans for expired idle workers. The 1s expiry age itself is fixed. |
+| `WithWarmIdleWorkers` | `256` | Workers kept parked on the wake channel instead of returning to the idle container. `<= 0` disables warm parking. |
+| `WithWarmIdleTimeout` | `1s` | How long a warm worker waits for work before exiting. |
+| `WithSubmitDrivenGrowth` | `true` | Whether a submission may start a worker when the outstanding backlog exceeds the workforce. |
+| `WithBurstSpawnLimit` | `256` | Workers the submit path may start before the scaler takes over. Refilled whenever the pool goes idle. |
 | `WithStatsSamplePeriod` | `100ms` | Rate-statistics sampling interval. |
-| `WithStatsWindowSize` | `10` | Number of sliding windows for median calculation. |
+| `WithStatsWindowSize` | `10` | Number of sliding windows for median calculation; also the size of the service-time ring. |
 | `WithScalerPeriod` | `10ms` | How often the scaler evaluates whether to spawn workers. |
-| `WithBacklogDecayFactor` | `0.3` | Weight (0–1) for backlog in the scaler target formula. Higher values make the scaler more aggressive at draining queues. |
+| `WithTargetUtilization` | `0.8` | Duty cycle Little's law targets, in (0, 1]. Little's law mode only. |
+| `WithBacklogScaling` / `WithLittleLawScaling` | Little's law | Selects the scaling formula; Little's law is the default and `WithBacklogScaling()` opts into the backlog heuristics. |
+| `WithBacklogDecayFactor` | `0.3` | Weight (0–1) for backlog in the scaler target formula. Higher values make the scaler more aggressive at draining queues. Backlog mode only. |
+| `WithDrainHorizon` | `15ms` | Time the scaler aims to spend clearing the current backlog. The backlog-driven ramp-up target is `ceil(queuedTasks × serviceTime / drainHorizon)`, the number of workers that can finish the queued work within that time. Shorter horizons ramp up harder and cost more peak workers. Backlog mode only. |
 | `WithZeroConsumeScaleInterval` | `100ms` | Minimum interval between growth steps of the zero-consume fallback: when the pool has queued work but the measured consumption is zero (e.g. a burst of long tasks after an idle period), the scaler grows on queue depth at most once per interval. |
 | `WithMaxZeroConsumeScaleStep` | `64` | Maximum number of workers a single zero-consume growth step may add. |
-| `WithDrainHorizon` | `15ms` | Time the scaler aims to spend clearing the current backlog. The backlog-driven ramp-up target is `ceil(queuedTasks × serviceTime / drainHorizon)`, the number of workers that can finish the queued work within that time. Shorter horizons ramp up harder and cost more peak workers. |
 | `WithPanicHandler` | `nil` | Custom `func(task Task, recovered any, stack []byte)` invoked when a task panics, replacing the default log line. Defaults to logging with `SetLogger`. |
 
-> **Note**: `WithTaskQueueSize` (default `20000`) controls the capacity of the internal handoff channel. With the default backpressure a submission that finds the queue full waits for room, so the queue size is the pool's burst window; `WithOverflowBuffer` stores those tasks in the chunked buffer instead and lets the submitter return immediately.
+Options ignore invalid values and keep the default, so a setting that appears to do nothing is usually out of range.
+
+> **Note**: with the default backpressure the handoff queue *is* the pool's burst window — a submission that finds it full waits for room, which keeps queue delay bounded by the queue capacity. `WithOverflowBuffer` lets the submitter return immediately by storing those tasks in the chunked buffer, at the cost of extra work per submission and a deeper queue; `WithBlockMode(NONBLOCK)` rejects instead and is usually the better choice for a latency-sensitive producer.
 
 ## Submitting Tasks
 
@@ -117,6 +133,18 @@ pool.Submit(agilepool.NewTask(func() error {
 `NewTask` wraps a plain `func() error` as a task. The `Task` execution method is private, so application code does not need to implement the task interface; use `TaskWithRetry` when retries are needed.
 
 `TaskFunc` returns `error` for compatibility with retry patterns; plain `Submit` does not inspect the returned error.
+
+### Observing acceptance
+
+`Submit` reports nothing: a task refused because the pool is closed or saturated is dropped silently. Use `TrySubmit` when the caller must know:
+
+```go
+if !pool.TrySubmit(task) {
+	http.Error(w, "system busy", http.StatusTooManyRequests)
+}
+```
+
+`TrySubmit` never waits, in any work mode: a task that cannot be queued immediately is rejected, which makes it the natural admission gate for a `NONBLOCK` pool. To count rejections without changing the call site, register the optional `Rejected` hook (see [Lifecycle Hooks](#lifecycle-hooks)) or use the `metrics` collector.
 
 ### Context-aware submission
 
@@ -172,6 +200,8 @@ pool.Submit(&agilepool.TaskWithRetry{
 })
 ```
 
+`RetryNum` counts *extra* attempts, so the task runs at most `RetryNum + 1` times, and the default backoff sleeps `MinBackOff × 2^n` (capped at `MaxBackOff`) before retry `n`. The retries sleep inside the worker goroutine: the worker stays occupied for the whole sequence, the measured service time includes the backoff, and the loop cannot be cancelled. A zero `MinBackOff` retries immediately.
+
 ## Idle Worker Containers
 
 The pool reuses idle workers. Choose the container that fits your workload:
@@ -199,13 +229,34 @@ The scaler is the core mechanism that keeps the worker count aligned with the su
 
 **2. Median extraction** — Each window retains the last `statsWindowSize` (10) samples **exactly**. `getMedianRates()` returns the **median** submit / consume / exit rate, which is far more resilient to short spikes than an average, and `getRunningAverage()` returns the mean running worker count over the same window.
 
-> The rates are measured exactly on purpose. The scaler derives its target from the *ratio* of two rates, and a bucketed histogram destroyed that ratio: a submit rate of 10000 and a consume rate of 3571 landed in the same bucket and both came back as 6000, so the scaler concluded that it was keeping up and never grew the pool. Exact samples keep the ratio intact.
+> The rates are measured exactly on purpose. The scaler derives its target from exact samples — the *ratio* of two rates in backlog mode, the arrival rate itself in Little's law mode — and a bucketed histogram destroyed that: a submit rate of 10000 and a consume rate of 3571 landed in the same bucket and both came back as 6000, so the scaler concluded that it was keeping up and never grew the pool. Exact samples keep the signal intact.
 
-**3. Scaling decision** — `scaleIfNeeded()` computes the target worker count from two independent signals and takes the larger one:
+**3. Scaling decision** — `scaleIfNeeded()` computes a target worker count, applies the floors listed below, then clamps it to the outstanding backlog (`pendingTasks`) and to `capacity`. The formula depends on the scaling mode.
+
+### Default: Little's law
 
 ```
-rateTarget  = submitMed × runningAvg / consumeMed          (Little's Law, steady state)
-drainTarget = ceil(queuedTasks × serviceTime / drainHorizon)  (burst ramp-up)
+target = ceil(arrivalRate × serviceTime / targetUtilization)
+```
+
+`arrivalRate` is the submit median of the last statistics window scaled to per second, and `serviceTime` is the median duration of recently finished tasks — measured per task into a lock-free ring (one task in eight) and ignored when the newest sample is older than one statistics window. `targetUtilization` (default 0.8) leaves 20% headroom, because at exactly λW any arrival or service-time variance turns into a standing queue.
+
+The target contains **no queue depth and no worker count**, so a backlog that exists only because the pool is undersized cannot inflate it and a scale-up cannot feed back on the next decision. That is what makes it safe to publish: `GetScalerTarget()` returns the clamped value and `GetScalerDemand()` the value from before the capacity clamp, so an external autoscaler can divide the demand by a per-pod concurrency budget (see [Autoscaling with KEDA](#autoscaling-with-keda)).
+
+Two corrections apply on top of the raw formula:
+
+- **Saturation bump** — while tasks are waiting for a worker, the target is raised to at least `running + max(running/2, 1)`. Little's law only measures the arrival rate the pool *accepts*, so a saturated pod and a correctly sized pod would otherwise report the same demand.
+- **Blocked-submitter floor** — a submitter waiting for room in the handoff queue means work is offered faster than the pool takes it, even when the queue is too short to show a backlog. The floor asks for `running + max(running/2, blockedSubmitters)`.
+
+When no task has been measured yet (a new or recently idle pool), Little's law has no `W` to multiply, so the target falls back to the outstanding backlog — or to the current worker count when there is no backlog — until the first measurement arrives.
+
+### Opt-in: backlog heuristics
+
+`WithBacklogScaling()` selects the older pipeline, which takes the larger of two targets:
+
+```
+rateTarget  = submitMed × runningAvg / consumeMed             (steady state)
+drainTarget = ceil(queuedTasks × serviceTime / drainHorizon)   (burst ramp-up)
 target      = max(rateTarget, drainTarget)
 ```
 
@@ -218,28 +269,37 @@ target      = max(rateTarget, drainTarget)
 
 `drainTarget` closes the gap the window leaves behind. The rate target only moves once per statistics window, so a cold pool that receives a burst stays at one worker for a whole window and then grows one bounded step per window — under IO workloads the burst is over before the target reacts and the throughput is lost.
 
-`drainTarget` is the number of workers that can finish the queued work within `drainHorizon` (default 15 ms). Its service time is measured from the completions of the previous scaler tick, so it is available within a tick rather than a whole window, and it describes the workload rather than the queue depth: a pool serving slow tasks opens a large one for the same queue, a pool serving fast tasks keeps a small one. The target contains no worker count, so it cannot feed back on the pool's own scaling decision, and it shrinks with the queue, so it cannot run away.
+`drainTarget` is the number of workers that can finish the queued work within `drainHorizon` (default 15 ms). Its service time is measured per task from a ring of recent completions, so it is available as soon as one task returns rather than after a whole window, and it describes the workload rather than the queue depth: a pool serving slow tasks opens a large one for the same queue, a pool serving fast tasks keeps a small one. The target contains no worker count, so it cannot feed back on the pool's own scaling decision, and it shrinks with the queue, so it cannot run away.
 
-When a backlog exists (tasks in the channel + chunked buffer), the scaler becomes more aggressive using a **dynamic decay factor**:
+When a backlog exists, the backlog-weighted target treats the waiting work as extra arrivals through a **dynamic decay factor**:
 
 ```
-bufPressure  = min(1.0, bufDepth / consumeMed × 0.15)
-dynamicDecay = backlogDecayFactor + (1 - backlogDecayFactor) × bufPressure
-effectiveSubmit = submitMed + totalBacklog × dynamicDecay
+pressure      = 1.0 when a submitter is blocked, else min(1.0, staging / consumeMed × 0.15)
+dynamicDecay  = backlogDecayFactor + (1 - backlogDecayFactor) × pressure
+waiting       = queuedTasks + blockedSubmitters
+backlogTarget = (submitMed + waiting × dynamicDecay) × runningAvg / consumeMed
 ```
+
+`staging` is whichever area actually holds the backlog: the handoff shards under the default backpressure, the chunked buffer when `WithOverflowBuffer` is enabled. Only waiting tasks count as extra arrivals — the tasks already executing are accounted for by the worker count.
 
 This means:
 - **Shallow backlog** → decay stays near `backlogDecayFactor` (0.3) → conservative scaling.
-- **Deep backlog** → `bufPressure` pushes decay toward 1.0 → aggressive scaling to drain quickly.
+- **Deep backlog** → pressure pushes decay toward 1.0 → aggressive scaling to drain quickly.
 
-The scaler also compensates for expected worker exits (`exitMed`) and re-checks under lock for thread safety before spawning.
+### Applied to both modes
+
+- **Backlog clamp** — the target never exceeds `pendingTasks`: a worker runs one task at a time, so more workers than outstanding tasks cannot help.
+- **Capacity clamp** — the target never exceeds `capacity`; `GetScalerDemand()` publishes the value from before this clamp, so a saturated pool can still say how much further it wants to grow.
+- **Queue-pressure floor** — once the pool has measured a service time and already runs at half its capacity or more, a pending backlog raises the target by a bounded step so it reaches the ceiling instead of settling at the current throughput. With the default unbounded capacity this floor never engages.
+- **Exit compensation** — the spawn count adds the worker exits expected during the next tick (`exitMed`), and is re-checked under lock for thread safety before spawning.
 
 ### Tuning the scaler
 
 | Scenario | Recommended tweak |
 | --- | --- |
-| Bursty, short-lived traffic | Increase `backlogDecayFactor` (e.g. 0.6) for faster ramp-up. |
-| Bursty, IO-bound traffic | Lower `WithDrainHorizon` (e.g. 8ms) so the pool opens up fast enough to drain the backlog. |
+| Saturated pods that must scale out | Keep the default Little's law mode and tune `WithTargetUtilization` (lower = more headroom per pod). |
+| Bursty, short-lived traffic | `WithBacklogScaling()` plus a higher `backlogDecayFactor` (e.g. 0.6) for faster ramp-up. |
+| Bursty, IO-bound traffic | `WithBacklogScaling()` and a lower `WithDrainHorizon` (e.g. 8ms) so the pool opens up fast enough to drain the backlog. |
 | Steady, predictable load | Decrease `scalerPeriod` to 5 ms for tighter tracking. |
 | Memory-constrained | Lower `WithWorkerNumCapacity` to cap peak workers. |
 
@@ -251,13 +311,13 @@ The scaler also compensates for expected worker exits (`exitMed`) and re-checks 
 pool.Wait()
 ```
 
-**Close** — stops accepting new tasks. Already submitted tasks continue to run. Idempotent and safe from any goroutine.
+**Close** — stops accepting new tasks; later submissions are rejected. Already submitted tasks continue to run, and the sampler and scaler keep ticking until the pool has drained, so accepted work still gets workers. The idle cleaner exits immediately. Idempotent and safe from any goroutine, including from inside a task — but do not call `Wait` from inside a task: the caller's own task is part of the pending count, so it can never reach zero.
 
 ```go
 pool.Close()
 ```
 
-Typical shutdown pattern:
+Typical shutdown pattern (either order works):
 
 ```go
 pool.Close()
@@ -305,7 +365,7 @@ pool.SetHook(h)
 
 ## Prometheus metrics
 
-The optional `metrics` package exposes eleven pool statistics using Prometheus text
+The optional `metrics` package exposes thirteen pool statistics using Prometheus text
 format 0.0.4. Task counters live in an opt-in `Collector` with no additional dependencies.
 Register its callbacks alongside your own hooks before the first submission:
 
@@ -333,11 +393,11 @@ The example uses NONBLOCK and returns 503 for rejected tasks, 202 for accepted t
 
 | Metric (default name) | Type | Meaning |
 | --- | --- | --- |
-| `agilepool_workers_running` | gauge | Workers in the run loop, including fetching tasks; excludes parked workers. |
+| `agilepool_workers_running` | gauge | Workers counted as running, including fetching tasks and warm workers parked on the wake channel; excludes workers in the idle container. |
 | `agilepool_workers_target` | gauge | Workers the adaptive scaler wants this pool to have, clamped to the backlog and the worker capacity. |
 | `agilepool_workers_demand` | gauge | Workers the adaptive scaler wants, before the worker capacity clamp. Equal to `workers_target` until the capacity binds. |
 | `agilepool_workers_saturated` | gauge | 1 when the scaler demand exceeds the worker capacity, 0 otherwise. |
-| `agilepool_workers_idle` | gauge | Worker structs parked for reuse. |
+| `agilepool_workers_idle` | gauge | Workers parked for reuse: the idle container plus warm workers on the wake channel. A warm worker is counted here and in `workers_running`. |
 | `agilepool_workers_created_total` | counter | Lifetime worker struct allocations, not goroutine starts. |
 | `agilepool_tasks_submitted_total` | counter | Accepted tasks observed since registration; each retrying task counts once. |
 | `agilepool_tasks_completed_total` | counter | Observed tasks whose worker handling finished, including recovered panics and cancellation skips; not a success count. |
@@ -456,11 +516,11 @@ CPU budget for the task mix. With a budget equal to the capacity every pod runs
 at exactly its ceiling, so the deployment keeps one pod of headroom and never
 settles.
 
-With Little's law sizing the published demand is allowed to exceed the
-worker capacity while the pod is saturated with work queued (`running +
-running/2`): that is the signal KEDA needs to add a replica. Without it, a
-saturated pod and a correctly sized pod report the same demand and the
-deployment never scales out.
+With Little's law sizing the published demand is raised to `running +
+running/2` whenever tasks are waiting for a worker, so a saturated pod reports
+a demand above its worker capacity: that is the signal KEDA needs to add a
+replica. Without it, a saturated pod and a correctly sized pod report the same
+demand and the deployment never scales out.
 
 This targets short IO-bound tasks. While such a task waits, the pod burns
 almost no CPU, so a CPU-based HPA never scales out even while the backlog

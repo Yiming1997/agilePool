@@ -24,8 +24,14 @@ func (tf TaskFunc) process() {
 }
 
 // TaskWithRetry runs Task up to RetryNum additional times with exponential
-// backoff whenever it returns an error. BackOffStrategy replaces the default
-// backoff schedule when set.
+// backoff whenever it returns an error, so the total number of executions is
+// RetryNum + 1. BackOffStrategy replaces the default backoff schedule when set.
+//
+// The retries sleep inside the worker goroutine, so the worker stays occupied
+// for the whole retry sequence and the measured service time grows with the
+// backoff; account for that when sizing the pool. The loop is not context-aware
+// and cannot be cancelled. A zero MinBackOff makes the default strategy sleep 0,
+// i.e. retry immediately.
 type TaskWithRetry struct {
 	MinBackOff      time.Duration
 	MaxBackOff      time.Duration

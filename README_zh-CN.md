@@ -19,15 +19,18 @@
 
 [English](README.md)
 
-`agilePool` 是一个高性能 Go goroutine 池。核心亮点是**基于滑动窗口速率统计的自适应扩缩容**（adaptive scaler），配合有界并发、空闲 worker 复用、无界任务缓冲（带背压）、可重试任务和优雅关闭——适合需要提交海量小型异步任务、同时又不希望无限制创建 goroutine 的应用。
+`agilePool` 是一个高性能 Go goroutine 池。核心亮点是**基于滑动窗口速率统计的自适应扩缩容**（adaptive scaler），配合有界并发、空闲 worker 复用、带严格背压的分片交接队列（以及可选的溢出缓冲区）、可重试任务和优雅关闭——适合需要提交海量小型异步任务、同时又不希望无限制创建 goroutine 的应用。
 
 ## 特性
 
-- **自适应扩缩容** — 基于精确中位数的速率追踪 + 感知任务耗时的积压目标，自动调节 worker 数量匹配提交负载，支持可配置的积压衰减因子应对突发流量。
+- **自适应扩缩容** — 根据滑动窗口中位数和实测的单任务耗时决定 worker 数量。**默认使用 Little 定律**（`到达率 × 服务时长 / 目标利用率`）；`WithBacklogScaling()` 可切回「在 `drainHorizon` 内清空队列」的积压启发式。
 - **有界 worker** — 通过 `WithWorkerNumCapacity` 限制最大并发数。
-- **无界任务缓冲** — 小容量内部交接 channel + 分块链表缓冲区，带背压上限（`maxChunkLen`）。
-- **阻塞 / 非阻塞提交模式** — `BLOCK` 模式下任务入队等待；`NONBLOCK` 模式下队列满时丢弃。
-- **空闲 worker 自动清理** — 后台清理器定期移除超时空闲 worker。
+- **分片交接队列** — 提交 channel 按 2 的幂拆成多个分片，避免生产者和 worker 串行争抢同一把 channel 锁。
+- **默认严格背压** — 队列满时提交方等待空位；`WithOverflowBuffer` 则改为把任务放进分块链表缓冲区（硬上限 `maxChunkLen`）。
+- **阻塞 / 非阻塞提交模式** — `BLOCK` 模式下任务入队等待；`NONBLOCK` 模式下分片满时直接拒绝。
+- **提交驱动的突发扩容** — 冷启动时提交路径可直接拉起 worker（上限 `burstSpawnLimit`），不必等下一个 scaler tick。
+- **热备 worker** — 最多 `warmIdleWorkers` 个 goroutine 停在唤醒 channel 上，下一个任务无需再付一次 goroutine 启动成本。
+- **空闲 worker 自动清理** — 后台清理器定期移除空闲超过固定 1s 的 worker。
 - **可插拔空闲容器** — LinkedList（FIFO 链表）、MinHeap（LRU 最小堆）、Treap（LRU 树堆）、Slice（FIFO 动态数组）、RingQueue（环形缓冲区，O(1) Pop）。
 - **可重试任务** — 默认指数退避，支持自定义退避策略。
 - **Context 感知提交** — `SubmitCtx` 支持入队前和入队后的协作取消。
@@ -35,6 +38,7 @@
 - **优雅关闭** — `Wait` 等待所有运行中任务完成；`Close` 停止接收新任务。
 - **自定义 Logger** — 可接入任何实现了 `Printf`/`Println` 的日志库（如 `zap.SugaredLogger`）。
 - **生命周期钩子** — `hook.NewHooks()` 分发 Submitted / Enqueued / Started / Completed / PoolClosed 回调，并支持可选的 Rejected 扩展；回调 panic 会被隔离并记录日志。
+- **Prometheus 指标** — 可选的 `metrics` 包以文本格式 0.0.4 暴露十三个池指标，包含 scaler 自己的 target 与 demand。
 
 ## 安装
 
@@ -88,19 +92,32 @@ defer pool.Close()
 
 | 配置项 | 默认值 | 说明 |
 | --- | --- | --- |
-| `WithCleanPeriod` | `500ms` | 后台清理器检查过期空闲 worker 的频率。 |
-| `WithWorkerNumCapacity` | `math.MaxInt64` | 最大运行 worker 数量。 |
-| `WithBlockMode` | `BLOCK` | `BLOCK` 队列满时阻塞等待；`NONBLOCK` 队列满时丢弃。 |
+| `WithWorkerNumCapacity` | `math.MaxInt64` | 最大运行 worker 数量，生产环境建议显式设置。 |
+| `WithTaskQueueSize` | `20000` | 内部交接队列的总容量，按 `ceil(size / 分片数)` 分给每个分片。 |
+| `WithTaskQueueShards` | 自动 | 交接队列分片数，向上取整到 2 的幂。`<= 0` 时：容量小于 1024 用 1 个分片，否则 `min(GOMAXPROCS, 32)`。 |
+| `WithBlockMode` | `BLOCK` | `BLOCK` 队列满时阻塞等待；`NONBLOCK` 分片满时直接拒绝。 |
+| `WithOverflowBuffer` | 关闭 | 队列满时把任务放进分块缓冲区，而不是让提交方等待。 |
 | `WithIdleContainerType` | `LinkedListType` | 空闲 worker 存储结构（详见[空闲 Worker 容器](#空闲-worker-容器)）。 |
+| `WithLockType` | `MutexLock` | 保护空闲容器的锁：`MutexLock`（`sync.Mutex`）或 `SpinLock`。 |
+| `WithCleanPeriod` | `500ms` | 后台清理器扫描过期空闲 worker 的频率；1s 的过期时长本身是固定的。 |
+| `WithWarmIdleWorkers` | `256` | 停在唤醒 channel 上的热备 worker 数；`<= 0` 关闭热备。 |
+| `WithWarmIdleTimeout` | `1s` | 热备 worker 等待任务多久后退出。 |
+| `WithSubmitDrivenGrowth` | `true` | 未完成任务数超过 worker 数时，是否允许提交路径直接拉起 worker。 |
+| `WithBurstSpawnLimit` | `256` | scaler 接手前提交路径最多可拉起的 worker 数；池子空闲后重新补满。 |
 | `WithStatsSamplePeriod` | `100ms` | 速率统计采样间隔。 |
-| `WithStatsWindowSize` | `10` | 用于中位数计算的滑动窗口数量。 |
+| `WithStatsWindowSize` | `10` | 用于中位数计算的滑动窗口数量，同时也是服务时长环形缓冲的大小。 |
 | `WithScalerPeriod` | `10ms` | 扩缩容器的检查周期。 |
-| `WithBacklogDecayFactor` | `0.3` | 积压在扩缩公式中的权重（0–1）。值越大，扩容越激进。 |
+| `WithTargetUtilization` | `0.8` | Little 定律的目标利用率，取值 (0, 1]；仅 Little 定律模式生效。 |
+| `WithBacklogScaling` / `WithLittleLawScaling` | Little 定律 | 选择扩缩公式；默认是 Little 定律，`WithBacklogScaling()` 切回积压启发式。 |
+| `WithBacklogDecayFactor` | `0.3` | 积压在扩缩公式中的权重（0–1）。值越大，扩容越激进。仅积压模式生效。 |
+| `WithDrainHorizon` | `15ms` | 清空当前积压的目标时间。积压驱动的爬坡目标为 `ceil(queuedTasks × serviceTime / drainHorizon)`，即能在该时间内干完排队任务所需的 worker 数。值越小爬坡越猛、峰值越高。仅积压模式生效。 |
 | `WithZeroConsumeScaleInterval` | `100ms` | 零消费兜底扩容的最小间隔：池子有排队但实测消费速率为 0 时（如空闲后突发长任务），按排队量扩容的频率上限。 |
 | `WithMaxZeroConsumeScaleStep` | `64` | 单次零消费扩容最多新增的 worker 数。 |
-| `WithDrainHorizon` | `15ms` | 清空当前积压的目标时间。积压驱动的爬坡目标为 `ceil(queuedTasks × serviceTime / drainHorizon)`，即能在该时间内干完排队任务所需的 worker 数。值越小爬坡越猛、峰值越高。 |
+| `WithPanicHandler` | `nil` | 任务 panic 时调用的 `func(task Task, recovered any, stack []byte)`，替代默认日志行；不设置则使用 `SetLogger` 记录。 |
 
-> **注意**：`WithTaskQueueSize`（默认 `20000`）控制内部交接 channel 的容量。默认背压下，队列满时的提交会等待空位，因此队列容量就是池子的突发窗口；启用 `WithOverflowBuffer` 才会把超出容量的任务放进分块缓冲区并让提交立即返回。
+非法取值会被静默忽略并保留默认值，因此「某个配置看起来没生效」通常是因为取值超出范围。
+
+> **注意**：默认背压下，交接队列容量就是池子的突发窗口——队列满时提交会等待空位，队列延迟因此被容量限制住。`WithOverflowBuffer` 让提交立即返回，把这些任务放进分块缓冲区，代价是每次提交多做一些工作、队列更深；对延迟敏感的生产者通常更适合用 `WithBlockMode(NONBLOCK)` 直接拒绝。
 
 ## 提交任务
 
@@ -116,6 +133,18 @@ pool.Submit(agilepool.NewTask(func() error {
 `NewTask` 可将普通的 `func() error` 便捷地包装为任务。`Task` 的执行方法为包内私有方法，业务代码不需要实现任务接口；需要使用重试时，可继续使用 `TaskWithRetry`。
 
 `TaskFunc` 返回 `error` 是为了兼容可重试任务模式；普通 `Submit` 不会检查返回值。
+
+### 观察任务是否被接受
+
+`Submit` 不返回任何结果：因池已关闭或已饱和而被拒绝的任务会被静默丢弃。需要知道结果时请用 `TrySubmit`：
+
+```go
+if !pool.TrySubmit(task) {
+	http.Error(w, "system busy", http.StatusTooManyRequests)
+}
+```
+
+`TrySubmit` 在任何模式下都不会等待：无法立即入队的任务直接被拒绝，因此它天然适合作为 `NONBLOCK` 池的准入闸门。若不想改调用方又想统计拒绝数，可以注册可选的 `Rejected` 钩子（见[生命周期钩子](#生命周期钩子)）或使用 `metrics` 采集器。
 
 ### 带 Context 提交
 
@@ -171,6 +200,8 @@ pool.Submit(&agilepool.TaskWithRetry{
 })
 ```
 
+`RetryNum` 指的是**额外**重试次数，因此任务最多执行 `RetryNum + 1` 次；默认退避在第 n 次重试前睡眠 `MinBackOff × 2^n`（上限 `MaxBackOff`）。重试是在 worker goroutine 内睡眠的：整个重试序列期间该 worker 都被占用，实测服务时长也包含退避时间，并且这个循环无法被取消。`MinBackOff` 为 0 时会立即重试。
+
 ## 空闲 Worker 容器
 
 池会复用空闲 worker。根据场景选择合适的存储结构：
@@ -198,13 +229,34 @@ Scaler 是整个池的核心调度机制，每 **`scalerPeriod`**（默认 10ms�
 
 **2. 中位数提取** — 每个窗口**精确保留**最近 `statsWindowSize`（10）个采样。`getMedianRates()` 返回 submit / consume / exit 速率的**中位数**——相比平均值，中位数对短暂毛刺的抵抗力强得多；`getRunningAverage()` 返回同一窗口内 running worker 数的均值。
 
-> 速率刻意用精确值统计。scaler 的目标值是两个速率的**比值**，而分桶直方图会把这个比值毁掉：submit 速率 10000 和 consume 速率 3571 落进同一个桶，都被报成 6000，scaler 于是认为自己在跟上，压根不扩容。精确采样保住了这个比值。
+> 速率刻意用精确值统计。scaler 的目标值来自精确采样——积压模式下是两个速率的**比值**，Little 定律模式下就是到达率本身——而分桶直方图会把它毁掉：submit 速率 10000 和 consume 速率 3571 落进同一个桶，都被报成 6000，scaler 于是认为自己在跟上，压根不扩容。精确采样保住了这个信号。
 
-**3. 扩缩决策** — `scaleIfNeeded()` 用两个互相独立的信号算目标 worker 数，取较大的那个：
+**3. 扩缩决策** — `scaleIfNeeded()` 先算出目标 worker 数，套用下文的几个下限，再按未完成任务数（`pendingTasks`）和 `capacity` 截断。具体公式取决于扩缩模式。
+
+### 默认：Little 定律
 
 ```
-rateTarget  = submitMed × runningAvg / consumeMed          (Little's Law 反推，稳态)
-drainTarget = ceil(queuedTasks × serviceTime / drainHorizon)  (突发爬坡)
+target = ceil(到达率 × 服务时长 / 目标利用率)
+```
+
+到达率是最近一个统计窗口 submit 中位数换算成的每秒值；服务时长是最近完成任务的耗时中位数——按任务逐个写入无锁环形缓冲（每 8 个任务采样 1 个），最新样本超过一个统计窗口则视为未测到。目标利用率（默认 0.8）留出 20% 余量，因为正好在 λW 时，任何到达或服务时长波动都会变成常驻队列。
+
+这个目标**既不含队列深度，也不含 worker 数**，所以「因为人不够而形成的积压」无法反过来抬高它，一次扩容也不会影响下一次决策。这正是它适合对外发布的原因：`GetScalerTarget()` 返回截断后的值，`GetScalerDemand()` 返回容量截断之前的值，外部自动扩缩容可以直接把 demand 除以每 Pod 并发预算（见[用 KEDA 做自动扩缩容](#用-keda-做自动扩缩容)）。
+
+在原始公式之上还有两个修正：
+
+- **饱和上浮** — 只要有任务在排队等 worker，目标至少抬到 `running + max(running/2, 1)`。Little 定律只能测到池子**接受**的到达率，否则饱和的 Pod 和大小正好的 Pod 会报出同样的 demand。
+- **阻塞提交者下限** — 有提交方在等队列空位，说明任务来得比池子收得快，即使队列太短、看不出积压。此时目标至少为 `running + max(running/2, 阻塞提交者数)`。
+
+尚未测到任何任务耗时（新建或刚空闲的池子）时，Little 定律没有 `W` 可乘，目标会退回未完成任务数（没有积压时保持当前 worker 数），直到第一次测量出现。
+
+### 可选：积压启发式
+
+`WithBacklogScaling()` 切回旧流水线，取两个目标中较大的那个：
+
+```
+rateTarget  = submitMed × runningAvg / consumeMed             (稳态)
+drainTarget = ceil(queuedTasks × serviceTime / drainHorizon)   (突发爬坡)
 target      = max(rateTarget, drainTarget)
 ```
 
@@ -217,28 +269,37 @@ target      = max(rateTarget, drainTarget)
 
 `drainTarget` 补的是窗口留下的缺口。速率目标每个统计窗口才能动一次，冷池接到突发后先用一个 worker 扛满整个窗口，之后每个窗口再涨一步有上限的一点点——IO 场景里突发往往在目标反应过来之前就结束了，吞吐就丢了。
 
-`drainTarget` 是「能在 `drainHorizon`（默认 15ms）内干完排队任务所需的 worker 数」。其中的服务时间用上一个 scaler tick 的完成数实测，一个 tick 内就有了，不用等整窗口；它描述的是任务本身而不是队列深度——同样深的队列，慢任务让池子开大，快任务让池子保持精简。这个目标里没有 worker 数，所以不会反过来影响池子的扩缩决策；它又随队列一起回落，所以不会失控。
+`drainTarget` 是「能在 `drainHorizon`（默认 15ms）内干完排队任务所需的 worker 数」。其中的服务时长是按任务逐个实测的，只要有一个任务返回就有了，不用等整窗口；它描述的是任务本身而不是队列深度——同样深的队列，慢任务让池子开大，快任务让池子保持精简。这个目标里没有 worker 数，所以不会反过来影响池子的扩缩决策；它又随队列一起回落，所以不会失控。
 
-当存在任务积压（channel + 分块缓冲区中的任务），scaler 通过**动态衰减因子**变得更激进：
+当存在任务积压时，积压加权目标通过**动态衰减因子**把等待中的任务当作额外到达：
 
 ```
-bufPressure  = min(1.0, bufDepth / consumeMed × 0.15)
-dynamicDecay = backlogDecayFactor + (1 - backlogDecayFactor) × bufPressure
-effectiveSubmit = submitMed + totalBacklog × dynamicDecay
+pressure      = 有提交者阻塞时为 1.0，否则 min(1.0, staging / consumeMed × 0.15)
+dynamicDecay  = backlogDecayFactor + (1 - backlogDecayFactor) × pressure
+waiting       = queuedTasks + 阻塞提交者数
+backlogTarget = (submitMed + waiting × dynamicDecay) × runningAvg / consumeMed
 ```
+
+`staging` 是真正承载积压的区域：默认背压下是交接分片，启用 `WithOverflowBuffer` 时是分块缓冲区。只有等待中的任务算额外到达——正在执行的任务已经由 worker 数体现。
 
 这意味着：
 - **积压较浅** → decay 接近 `backlogDecayFactor`（0.3）→ 保守扩容，避免过度反应。
-- **积压较深** → `bufPressure` 将 decay 推向 1.0 → 激进扩容，快速消化积压。
+- **积压较深** → pressure 将 decay 推向 1.0 → 激进扩容，快速消化积压。
 
-此外，scaler 还会补偿预期退出的 worker 数（`exitMed`），并在持锁状态下二次确认防止超容。
+### 两种模式都会做的收尾
+
+- **积压截断** — 目标不超过 `pendingTasks`：一个 worker 同时只跑一个任务，worker 多于未完成任务数没有意义。
+- **容量截断** — 目标不超过 `capacity`；`GetScalerDemand()` 发布的是这一步之前的值，所以饱和的池子仍能表达「还想再涨多少」。
+- **队列压力下限** — 当池子已测到服务时长、且已经跑到容量的一半以上时，只要还有积压，就按有上限的一步抬高目标，让它顶到上限而不是停在当前吞吐上。默认无上限容量下这个下限不会生效。
+- **退出补偿** — 实际拉起数量会加上下一跳预期退出的 worker 数（`exitMed`），并在持锁状态下二次确认防止超容。
 
 ### 调优建议
 
 | 场景 | 建议调整 |
 | --- | --- |
-| 突发短流量 | 增大 `backlogDecayFactor`（如 0.6），加快扩容响应。 |
-| 突发 IO 流量 | 调小 `WithDrainHorizon`（如 8ms），让池子更快爬坡到能消化积压的规模。 |
+| Pod 饱和后需要扩容 | 保持默认的 Little 定律模式，调整 `WithTargetUtilization`（越小每 Pod 余量越大）。 |
+| 突发短流量 | `WithBacklogScaling()` + 增大 `backlogDecayFactor`（如 0.6），加快扩容响应。 |
+| 突发 IO 流量 | `WithBacklogScaling()` + 调小 `WithDrainHorizon`（如 8ms），让池子更快爬坡到能消化积压的规模。 |
 | 平稳可预测负载 | 减小 `scalerPeriod` 至 5ms，更紧密跟踪。 |
 | 内存受限 | 降低 `WithWorkerNumCapacity` 限制峰值 worker 数。 |
 
@@ -250,13 +311,13 @@ effectiveSubmit = submitMed + totalBacklog × dynamicDecay
 pool.Wait()
 ```
 
-**Close** — 停止接收新任务，已提交的任务继续执行完毕。幂等操作，可从任意 goroutine 安全调用。
+**Close** — 停止接收新任务，之后的提交会被拒绝。已提交的任务继续执行完毕；采样器和 scaler 会继续运行直到池子排空，保证已接受的任务还能拿到 worker，空闲清理器则立即退出。幂等操作，可从任意 goroutine 安全调用（包括任务内部）；但不要在任务内部调用 `Wait`——调用方自己的任务也在未完成计数里，计数永远到不了零。
 
 ```go
 pool.Close()
 ```
 
-典型关闭模式：
+典型关闭模式（两种顺序都可以）：
 
 ```go
 pool.Close()
@@ -332,11 +393,11 @@ mux.Handle("/metrics", metrics.Handler(collector))
 
 | 指标名（默认） | 类型 | 含义 |
 | --- | --- | --- |
-| `agilepool_workers_running` | gauge | 处于运行循环中的 worker，包含取任务阶段，不含空闲停放的 worker。 |
+| `agilepool_workers_running` | gauge | 计入运行中的 worker，包含取任务阶段和停在唤醒 channel 上的热备 worker；不含空闲容器中的 worker。 |
 | `agilepool_workers_target` | gauge | 自适应 scaler 认为这个池应该拥有的 worker 数，已按积压任务数和 worker 上限截断。 |
 | `agilepool_workers_demand` | gauge | 自适应 scaler 想要的 worker 数，尚未按 worker 上限截断；上限没生效时与 `workers_target` 相同。 |
 | `agilepool_workers_saturated` | gauge | scaler 的需求超过 worker 上限时为 1，否则为 0。 |
-| `agilepool_workers_idle` | gauge | 等待复用的空闲 worker 对象数。 |
+| `agilepool_workers_idle` | gauge | 等待复用的 worker：空闲容器 + 唤醒 channel 上的热备 worker。热备 worker 同时计入本指标和 `workers_running`。 |
 | `agilepool_workers_created_total` | counter | 累计分配的 worker 对象数，不是 goroutine 启动次数。 |
 | `agilepool_tasks_submitted_total` | counter | 从注册回调开始观察到的接受任务数；任务内部重试不重复计数。 |
 | `agilepool_tasks_completed_total` | counter | 观察到的已结束 worker 处理的任务数，包含恢复的 panic 和取消后跳过的任务，不代表业务成功。 |
@@ -438,9 +499,10 @@ spec:
 能支撑的并发。如果 budget 等于上限，每个 Pod 都正好跑在上限上，部署会永远保留
 一个 Pod 的余量、无法收敛。
 
-在 Little 定律模式下，Pod 在「顶到上限且还有任务排队」时允许报出
-超过 worker 上限的 demand（`running + running/2`）——这正是 KEDA 扩容所需的信号。
-没有它，一个饱和的 Pod 和一个大小正好的 Pod 报出同样的 demand，部署永远不会扩容。
+在 Little 定律模式下，只要有任务在排队等 worker，发布的 demand 就会被抬到
+`running + running/2`，因此饱和的 Pod 会报出超过 worker 上限的 demand——这正是
+KEDA 扩容所需的信号。没有它，一个饱和的 Pod 和一个大小正好的 Pod 报出同样的
+demand，部署永远不会扩容。
 
 这个方案针对的是**短时 IO 密集任务**。这类任务等待期间几乎不消耗 CPU，所以
 即便队列在堆积，CPU 型 HPA 也不会扩容：在 kind 集群上实测，两个 Pod 把队列从

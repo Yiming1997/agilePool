@@ -23,6 +23,11 @@ import (
 
 // Hooks stores and dispatches lifecycle callbacks. It implements the
 // agilepool.Hooks interface and its optional rejection extension.
+//
+// Registration is mutex-guarded, but the Dispatch methods read the callback
+// slices without taking that lock, so every Add* call must complete before the
+// dispatcher is published to a pool that is already processing tasks. Use
+// hook/dynamic for registration while tasks are in flight.
 type Hooks struct {
 	mu            sync.RWMutex
 	taskSubmitted []agilepool.TaskHook
