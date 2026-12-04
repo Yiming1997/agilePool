@@ -136,7 +136,9 @@ type Pool struct {
 	// over the pool lifetime. For the number of currently active workers,
 	// use GetRunningWorkersNum().
 	workerCreateCount int64
-	// taskBuf stores tasks in a chunked linked-list buffer when taskQueue is full.
+	// taskBuf stores tasks in a chunked linked-list buffer when the handoff
+	// shards are full. It is only written when WithOverflowBuffer is enabled;
+	// with the default strict backpressure a submitter waits for room instead.
 	taskBuf *chunkedTaskBuffer
 
 	// pendingTasks counts submitted tasks that have not completed yet: queued,
@@ -359,8 +361,12 @@ func (p *Pool) getLogger() Logger {
 }
 
 // Submit enqueues task for asynchronous execution. A nil task is ignored.
-// Whether a saturated pool makes the caller wait depends on the configured
-// WorkMode.
+//
+// With the default strict backpressure a saturated pool makes the caller wait
+// for room in the handoff queue; WithBlockMode(NONBLOCK) rejects the task
+// instead. Submit reports neither outcome: use TrySubmit to observe a rejection,
+// or the optional RejectedHooks extension to count them. After Close every
+// submission is dropped.
 func (p *Pool) Submit(task Task) {
 	if isNilTask(task) {
 		return
@@ -784,6 +790,8 @@ func (p *Pool) expiredWorkerCleaner() {
 		select {
 		case <-ticker.C:
 			p.muIdle.Lock()
+			// The expiry age is a fixed 1s; cleanPeriod only sets how often this
+			// scan runs, not how long an idle worker is kept.
 			p.idleWorks.RemoveExpired(time.Now(), 1*time.Second)
 			p.muIdle.Unlock()
 			runtime.Gosched()
@@ -876,12 +884,14 @@ func (p *Pool) littleLawTarget(submitMed float64, serviceTime time.Duration, run
 	return target
 }
 
-// littleLawBump returns how many extra workers to ask for while Little's law
-// is at or above the worker cap with work waiting. Little's law alone cannot
-// see saturation: with backpressure it only measures the arrival rate it
-// accepts, so a saturated pod and a correctly sized one report the same target.
-// The bump is a fraction of the current size so an external autoscaler can keep
-// adding capacity until the queues drain.
+// littleLawBump returns how many extra workers to ask for while tasks are
+// waiting for a worker. Little's law alone cannot see saturation: with
+// backpressure it only measures the arrival rate it accepts, so a saturated pod
+// and a correctly sized one report the same target. The bump is a fraction of
+// the current size, not of the queue depth, so an external autoscaler can keep
+// adding capacity until the queues drain without the demand jumping to "enough
+// workers to clear the whole backlog". It returns 0 when nothing is queued or no
+// worker is running.
 func (p *Pool) littleLawBump(running int64) int64 {
 	return p.littleLawBumpFor(running, p.queuedTasks())
 }
@@ -913,12 +923,15 @@ func (p *Pool) blockedFloor(running int64) int64 {
 	return running + p.growthStep(running, blocked)
 }
 
-// growthStep is how many workers to add: half the current size, or one per
-// blocked submitter, whichever is larger, and at least one.
-func (p *Pool) growthStep(running, blocked int64) int64 {
+// growthStep is how many workers to add: half the current size, or floorCount
+// when that is larger, and at least one. The second argument is a
+// caller-supplied floor rather than necessarily a blocked-submitter count: the
+// saturation paths pass the number of blocked submitters, littleLawBumpFor
+// passes 1, and the queue-pressure floor passes the number of tasks waiting.
+func (p *Pool) growthStep(running, floorCount int64) int64 {
 	step := running / 2
-	if blocked > step {
-		step = blocked
+	if floorCount > step {
+		step = floorCount
 	}
 	if step < 1 {
 		step = 1
@@ -978,9 +991,9 @@ func (p *Pool) scaleIfNeeded() {
 	// queue depth: a pool serving slow tasks needs many workers to drain a
 	// queue, a pool serving fast tasks needs few.
 	//
-	// The measurement is 0 when the pool has not finished a task recently, and
-	// the drain target is skipped then instead of sizing the pool from a
-	// guess.
+	// The measurement is 0 when the pool has not finished a task recently. The
+	// drain target is then skipped, and Little's law falls back to the
+	// outstanding backlog, instead of sizing the pool from a guess.
 	serviceTime := p.measureServiceTime()
 
 	bufDepth := p.taskBuf.Len()
@@ -1013,6 +1026,12 @@ func (p *Pool) scaleIfNeeded() {
 	// stale window.
 	runningAvg := p.getRunningAverage()
 
+	// The three targets below (rate, backlog-weighted, drain) only decide the
+	// pool size in ScalingBacklog mode. In the default ScalingLittleLaw mode
+	// they are still computed and then replaced wholesale further down, so they
+	// do not move a default pool; keep them consistent with each other, but read
+	// them as the backlog-mode pipeline.
+	//
 	// Rate-based target: target = b / a = submitMed * runningAvg / consumeMed.
 	// The implied service time (runningAvg / consumeMed) is a property of the
 	// observed window, not of the pool's current size.
@@ -1083,7 +1102,7 @@ func (p *Pool) scaleIfNeeded() {
 
 	// Little's law mode replaces every target above with
 	//
-	//	target = ceil(arrivalRate × serviceTime)
+	//	target = ceil(arrivalRate × serviceTime / targetUtilization)
 	//
 	// because the backlog-driven targets answer a different question: "how many
 	// workers would clear the current queue within the drain horizon". That
@@ -1128,6 +1147,10 @@ func (p *Pool) scaleIfNeeded() {
 	// path. Add a bounded growth step while work is pending and the pool is
 	// below its hard ceiling, so the target reaches capacity instead of
 	// stabilizing at the current throughput.
+	//
+	// The floor only engages once the pool already runs at half its capacity or
+	// more (running*2 >= capacity): a small pool is left to the targets above,
+	// and an unbounded-capacity pool (the default) never reaches that ratio.
 	if serviceTime > 0 && totalBacklog > running && running < p.capacity &&
 		running*2 >= p.capacity {
 		pending := totalBacklog - running
@@ -1319,11 +1342,16 @@ func (p *Pool) scaler() {
 	}
 }
 
-// Close marks the pool as closed and stops its background cleaner goroutine.
-// After Close:
-//   - new Submit calls become no-ops (the task is dropped, no goroutine is started)
+// Close marks the pool as closed and stops accepting new work. After Close:
+//   - new submissions are rejected (the task is dropped, no goroutine is started)
 //   - in-flight tasks already submitted continue to run to completion
 //   - Wait() returns once all in-flight tasks are done, enabling graceful shutdown
+//
+// Close does not wait for in-flight tasks, and it does not stop the stats
+// sampler or the scaler immediately: both keep ticking until the pool is closed
+// and drained, so accepted tasks still get workers. The idle cleaner exits at
+// once, and submitters blocked on the handoff queue are released with their task
+// dropped.
 //
 // Close is idempotent and safe to call from any goroutine, including from
 // within a running task.
@@ -1407,11 +1435,12 @@ func (p *Pool) GetWorkerCreateCount() int64 {
 // GetScalerTarget returns the number of workers the adaptive scaler last
 // decided this pool should have.
 //
-// The scaler derives the value from the submit and consume rate medians and
-// from the measured per-task service time, then clamps it to the outstanding
-// backlog and to the configured worker capacity. It is therefore the number
-// of workers that would be useful right now, not the number that happen to
-// be running.
+// In the default Little's law mode the value is ceil(arrivalRate × serviceTime
+// / targetUtilization), raised by a saturation bump while tasks wait for a
+// worker; in ScalingBacklog mode it is the larger of the rate and drain targets.
+// Either way it is clamped to the outstanding backlog and to the configured
+// worker capacity. It is therefore the number of workers that would be useful
+// right now, not the number that happen to be running.
 //
 // The value is published on every scaler tick, including ticks that decide
 // no new worker is needed, so it stays meaningful while the pool is at
@@ -1467,10 +1496,10 @@ func (p *Pool) GetQueuedTaskCount() int64 {
 	return p.queuedTasks()
 }
 
-// GetTaskQueueLen returns the number of tasks currently queued in the
-// handoff channel (taskQueue), i.e. tasks submitted but not yet picked
-// up by a worker. This is a snapshot of len(taskQueue) and does not
-// include tasks waiting in the chunked overflow buffer.
+// GetTaskQueueLen returns the number of tasks currently queued in the handoff
+// shards, i.e. tasks submitted but not yet picked up by a worker. It is the sum
+// of len() over the shards, read one shard at a time, and does not include tasks
+// waiting in the chunked overflow buffer; use GetQueuedTaskCount for both.
 func (p *Pool) GetTaskQueueLen() int {
 	// Returns the number of tasks across all handoff-queue shards that have
 	// been submitted but not yet picked up by a worker.
@@ -1481,15 +1510,17 @@ func (p *Pool) GetTaskQueueLen() int {
 	return total
 }
 
-// GetTaskQueueCapacity returns the capacity of the handoff channel
-// (taskQueue) configured for this pool.
+// GetTaskQueueCapacity returns the total handoff capacity configured for this
+// pool (WithTaskQueueSize). It is not the sum of the shard capacities: each
+// shard holds ceil(size / shards), so the real total can be slightly larger.
 func (p *Pool) GetTaskQueueCapacity() int {
 	return p.taskQueueSize
 }
 
-// GetIdleWorkerCount returns the number of workers currently parked in
-// the idle container, waiting to be reused. These workers are not
-// actively processing tasks.
+// GetIdleWorkerCount returns the number of workers waiting to be reused: those
+// parked in the idle container plus the warm workers parked on the wake channel.
+// Neither is processing a task, but a warm worker is still counted as running by
+// GetRunningWorkersNum, so the two getters can overlap.
 func (p *Pool) GetIdleWorkerCount() int64 {
 	// Returns the current number of idle workers available for task assignment.
 	// Warm workers are parked on the wake channel rather than in the idle
@@ -1497,10 +1528,10 @@ func (p *Pool) GetIdleWorkerCount() int64 {
 	return p.idleWorks.Len() + atomic.LoadInt64(&p.warmIdle)
 }
 
-// GetCapacity returns the maximum number of workers that the pool can
-// create and maintain concurrently. This value is set during pool
-// initialization and remains constant throughout the pool's lifecycle.
-// Using a getter function provides a more idiomatic and professional API.
+// GetCapacity returns the maximum number of workers that the pool can run
+// concurrently, as configured by WithWorkerNumCapacity. The value is fixed when
+// the pool is created and stays constant for its lifetime; the default is
+// unbounded (math.MaxInt64).
 func (p *Pool) GetCapacity() int64 {
 	return p.capacity
 }
