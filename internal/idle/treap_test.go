@@ -370,3 +370,50 @@ func TestTreap_ReuseAfterDrain(t *testing.T) {
 		}
 	})
 }
+
+func TestTreap_AddDoesNotAllocate(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	workers := make([]*testWorker, 64)
+	for i := range workers {
+		workers[i] = newTestWorker(now.Add(time.Duration(i) * time.Second))
+	}
+
+	tr := NewTreap[*testWorker]()
+	// Warm the node pool up so the first Get does not allocate a node.
+	for _, w := range workers {
+		tr.Add(w)
+	}
+	for range workers {
+		tr.Pop()
+	}
+
+	allocs := testing.AllocsPerRun(100, func() {
+		for _, w := range workers {
+			tr.Add(w)
+			tr.Pop()
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("Add allocated %v objects per run, want 0", allocs)
+	}
+}
+
+// BenchmarkTreapAdd measures the cost of one Add/Pop cycle, including the
+// allocations it makes.
+func BenchmarkTreapAdd(b *testing.B) {
+	now := time.Unix(1_700_000_000, 0)
+	workers := make([]*testWorker, 64)
+	for i := range workers {
+		workers[i] = newTestWorker(now.Add(time.Duration(i) * time.Second))
+	}
+
+	tr := NewTreap[*testWorker]()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		for _, w := range workers {
+			tr.Add(w)
+			tr.Pop()
+		}
+	}
+}
