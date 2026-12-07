@@ -403,6 +403,38 @@ func TestTreap_AddDoesNotAllocate(t *testing.T) {
 	}
 }
 
+func TestTreap_SplitDoesNotAllocate(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	tr := NewTreap[*testWorker]()
+	for i := 0; i < 64; i++ {
+		tr.Add(newTestWorker(now.Add(time.Duration(i) * time.Second)))
+	}
+
+	// split+merge is an identity round-trip, so the measured loop
+	// neither allocates nodes nor touches the node pool.
+	k := time.Unix(1_700_000_030, 0)
+	allocs := testing.AllocsPerRun(100, func() {
+		l, r := tr.split(tr.root, k)
+		tr.root = tr.merge(l, r)
+	})
+	if allocs != 0 {
+		t.Fatalf("split allocated %v objects per run, want 0", allocs)
+	}
+
+	// Guard against a vacuous measurement: the tree must be intact.
+	if tr.Len() != 64 {
+		t.Fatalf("tree size changed: got %d, want 64", tr.Len())
+	}
+	prev := now.Add(-time.Second)
+	for i := 0; i < 64; i++ {
+		w := tr.Pop()
+		if w == nil || !w.DatedTime().After(prev) {
+			t.Fatalf("order broken at %d", i)
+		}
+		prev = w.DatedTime()
+	}
+}
+
 // BenchmarkTreapAdd measures the cost of one Add/Pop cycle, including the
 // allocations it makes.
 func BenchmarkTreapAdd(b *testing.B) {
