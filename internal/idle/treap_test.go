@@ -372,6 +372,11 @@ func TestTreap_ReuseAfterDrain(t *testing.T) {
 }
 
 func TestTreap_AddDoesNotAllocate(t *testing.T) {
+
+	if raceEnabled {
+		t.Skip("allocation counts include race-detector instrumentation; zero-alloc assertion requires a non-race build")
+	}
+
 	now := time.Unix(1_700_000_000, 0)
 	workers := make([]*testWorker, 64)
 	for i := range workers {
