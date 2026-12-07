@@ -372,9 +372,8 @@ func TestTreap_ReuseAfterDrain(t *testing.T) {
 }
 
 func TestTreap_AddDoesNotAllocate(t *testing.T) {
-
 	if raceEnabled {
-		t.Skip("allocation counts include race-detector instrumentation; zero-alloc assertion requires a non-race build")
+		t.Skip("sync.Pool randomly drops items under the race detector; zero-alloc assertion requires a non-race build")
 	}
 
 	now := time.Unix(1_700_000_000, 0)
