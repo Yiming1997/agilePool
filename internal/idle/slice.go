@@ -28,7 +28,7 @@ func (s *Slice[T]) Add(w T) {
 }
 
 // Pop removes and returns the element at the head of the slice (FIFO).
-// Returns the zero value of T if the slice is empty. O(n) due to shifting elements.
+// Returns the zero value of T if the slice is empty. O(1).
 func (s *Slice[T]) Pop() T {
 	if s.Len() == 0 {
 		var zero T
