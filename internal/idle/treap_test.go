@@ -371,6 +371,10 @@ func TestTreap_ReuseAfterDrain(t *testing.T) {
 	})
 }
 
+// TestTreap_AddDoesNotAllocate guards against Add heap-allocating the split
+// cut-off. It only detects that regression when inlining is disabled: with
+// inlining on, escape analysis can hide the allocation, so CI runs it with
+// `go test -gcflags=-l -run '^TestTreap_AddDoesNotAllocate$' ./internal/idle`.
 func TestTreap_AddDoesNotAllocate(t *testing.T) {
 	if raceEnabled {
 		t.Skip("sync.Pool randomly drops items under the race detector; zero-alloc assertion requires a non-race build")
@@ -434,22 +438,16 @@ func TestTreap_SplitDoesNotAllocate(t *testing.T) {
 	}
 }
 
-// BenchmarkTreapAdd measures the cost of one Add/Pop cycle, including the
-// allocations it makes.
+// BenchmarkTreapAdd measures the cost of one Add/Pop pair on an empty treap,
+// including the allocations it makes. Each b.N iteration is exactly one pair.
 func BenchmarkTreapAdd(b *testing.B) {
-	now := time.Unix(1_700_000_000, 0)
-	workers := make([]*testWorker, 64)
-	for i := range workers {
-		workers[i] = newTestWorker(now.Add(time.Duration(i) * time.Second))
-	}
+	w := newTestWorker(time.Unix(1_700_000_000, 0))
 
 	tr := NewTreap[*testWorker]()
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		for _, w := range workers {
-			tr.Add(w)
-			tr.Pop()
-		}
+		tr.Add(w)
+		tr.Pop()
 	}
 }
