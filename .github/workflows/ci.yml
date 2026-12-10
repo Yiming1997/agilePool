@@ -21,6 +21,10 @@ jobs:
         run: go vet ./...
       - name: Test (short, race, coverage)
         run: go test -short -race -covermode=atomic -coverprofile=coverage.out ./... -timeout 15m
+      # The race build skips zero-alloc assertions, and inlining can hide
+      # heap escapes, so check Add's allocations without race and inlining.
+      - name: Test (zero-alloc regression, no inlining)
+        run: go test -count=1 -gcflags=-l -run '^TestTreap_AddDoesNotAllocate$' ./internal/idle
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v5
         with:
