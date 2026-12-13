@@ -370,3 +370,84 @@ func TestTreap_ReuseAfterDrain(t *testing.T) {
 		}
 	})
 }
+
+// TestTreap_AddDoesNotAllocate guards against Add heap-allocating the split
+// cut-off. It only detects that regression when inlining is disabled: with
+// inlining on, escape analysis can hide the allocation, so CI runs it with
+// `go test -gcflags=-l -run '^TestTreap_AddDoesNotAllocate$' ./internal/idle`.
+func TestTreap_AddDoesNotAllocate(t *testing.T) {
+	if raceEnabled {
+		t.Skip("sync.Pool randomly drops items under the race detector; zero-alloc assertion requires a non-race build")
+	}
+
+	now := time.Unix(1_700_000_000, 0)
+	workers := make([]*testWorker, 64)
+	for i := range workers {
+		workers[i] = newTestWorker(now.Add(time.Duration(i) * time.Second))
+	}
+
+	tr := NewTreap[*testWorker]()
+	// Warm the node pool up so the first Get does not allocate a node.
+	for _, w := range workers {
+		tr.Add(w)
+	}
+	for range workers {
+		tr.Pop()
+	}
+
+	allocs := testing.AllocsPerRun(100, func() {
+		for _, w := range workers {
+			tr.Add(w)
+			tr.Pop()
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("Add allocated %v objects per run, want 0", allocs)
+	}
+}
+
+func TestTreap_SplitDoesNotAllocate(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	tr := NewTreap[*testWorker]()
+	for i := 0; i < 64; i++ {
+		tr.Add(newTestWorker(now.Add(time.Duration(i) * time.Second)))
+	}
+
+	// split+merge is an identity round-trip, so the measured loop
+	// neither allocates nodes nor touches the node pool.
+	k := time.Unix(1_700_000_030, 0)
+	allocs := testing.AllocsPerRun(100, func() {
+		l, r := tr.split(tr.root, k)
+		tr.root = tr.merge(l, r)
+	})
+	if allocs != 0 {
+		t.Fatalf("split allocated %v objects per run, want 0", allocs)
+	}
+
+	// Guard against a vacuous measurement: the tree must be intact.
+	if tr.Len() != 64 {
+		t.Fatalf("tree size changed: got %d, want 64", tr.Len())
+	}
+	prev := now.Add(-time.Second)
+	for i := 0; i < 64; i++ {
+		w := tr.Pop()
+		if w == nil || !w.DatedTime().After(prev) {
+			t.Fatalf("order broken at %d", i)
+		}
+		prev = w.DatedTime()
+	}
+}
+
+// BenchmarkTreapAdd measures the cost of one Add/Pop pair on an empty treap,
+// including the allocations it makes. Each b.N iteration is exactly one pair.
+func BenchmarkTreapAdd(b *testing.B) {
+	w := newTestWorker(time.Unix(1_700_000_000, 0))
+
+	tr := NewTreap[*testWorker]()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		tr.Add(w)
+		tr.Pop()
+	}
+}
