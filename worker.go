@@ -12,8 +12,8 @@ type worker struct {
 	// cursor is the shard index this worker starts scanning from. A per-worker
 	// start point spreads channel-lock pressure across the handoff shards.
 	cursor uint64
-	// samples counts completed tasks; service time is recorded on a small
-	// sample of them instead of every task.
+	// samples drives the fallback stride for service-time sampling. Slow tasks
+	// and scaler refresh requests sample every task instead.
 	samples uint64
 }
 
@@ -185,10 +185,16 @@ func (w *worker) runTask(task Task) {
 	// Measure the task itself, not the tick it happens to land in. The scaler
 	// multiplies this by the arrival rate (Little's law) or by the queue depth
 	// (backlog mode), and an estimate derived from the tick aggregates reports
-	// the tick period whenever the pool has spare workers. Sampling one in eight
-	// tasks removes seven time.Now calls per task while keeping the service-time
-	// ring fresh.
-	if w.samples&7 == 0 {
+	// the tick period whenever the pool has spare workers. The stride keeps
+	// short, fast tasks cheap, while slow tasks and the scaler's refresh
+	// requests sample every task so a low-utilisation pod cannot lose its
+	// service-time measurement.
+	flags := w.pool.serviceSampleFlags.Load()
+	sample := flags&serviceSampleFlagEveryTask != 0 || w.samples&(serviceTimeSampleStride-1) == 0
+	if !sample && flags&serviceSampleFlagRequested != 0 {
+		sample = w.pool.serviceSampleFlags.CompareAndSwap(flags, flags&^serviceSampleFlagRequested)
+	}
+	if sample {
 		start := time.Now()
 		defer func() { w.pool.recordServiceTime(time.Since(start)) }()
 	}

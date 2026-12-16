@@ -7,10 +7,10 @@ KEDA 内置的 `metrics-api` scaler 会读取 Service 每个就绪 endpoint 的
 adapter**：scaler 通过 EndpointSlice 找到 Service，逐个 Pod 直接拉取并解析
 Prometheus 文本格式。
 
-副本数跟着池自己的决策走，而不是跟着 CPU 这个代理指标走：
+副本数跟着池的原始 Little 定律需求走，而不是跟着 CPU 这个代理指标走：
 
 ```
-replicas = ceil( 所有 Pod 的 agilepool_workers_demand 之和 / budget )
+replicas = ceil( 所有 Pod 的 agilepool_workers_demand_littlelaw 之和 / budget )
 ```
 
 `budget` 是单个 Pod 在扩容前应当承担的并发数。
@@ -37,7 +37,7 @@ CPU 型 HPA 永远停在两个副本：Pod 在等 IO 而不是烧 CPU，利用�
 
 | | 按 tick 测服务时间 | 按任务测服务时间 |
 | --- | --- | --- |
-| 风暴期间的 `workers_demand` | 0 | 237 → 442 |
+| 风暴期间的旧 `workers_demand` | 0 | 237 → 442 |
 | 副本数 | 2 → 2，永不扩 | 2 → 4 → 6 |
 | 队列峰值 | 3554 且还在涨 | 426，之后降到 0 |
 | Pod CPU | 80m → 60m，**反而降了** | 66m → 137m |
@@ -58,8 +58,8 @@ tick 内完成时才采得到样本，于是比 `10 × scalerPeriod`（默认 10
 - Kubernetes 1.23 或更新
 - KEDA 2.19.0 或更新。`aggregationType` 和
   `aggregateFromKubeServiceEndpoints` 这两个字段在 2.19 之前不存在
-- `agilepool_workers_demand` 指标，需要本分支之后的 agilePool 版本。如果
-  用的是已发布的旧版本，改用 `scaledobject-workers-target.yaml`
+- `agilepool_workers_demand_littlelaw` 指标，需要包含该指标的 agilePool
+  版本。如果用的是已发布的旧版本，改用 `scaledobject-workers-target.yaml`
 
 ## 快速开始
 
@@ -102,26 +102,27 @@ kubectl -n default run load --rm -it --image=curlimages/curl --restart=Never -- 
 
 | 指标 | 单位 | 什么时候用 |
 | --- | --- | --- |
-| `agilepool_workers_demand` | 并发度 | **推荐**。不受 worker 上限截断，饱和的 Pod 依然能报告"我还想再要多少" |
+| `agilepool_workers_demand_littlelaw` | 并发度（浮点） | **推荐**。原始 `到达率 × 服务时长 / 目标利用率`，不取整，不含 running、饱和、队列/积压或容量下限 |
 | `agilepool_workers_target` | 并发度 | 任何 agilePool v2 版本都能用。受上限截断，扩容步长被量化成 `capacity / budget` |
+| `agilepool_workers_demand` | 并发度 | 旧的内部目标。包含池自己的饱和、running-worker 和队列压力下限，适合兼容/调试，不适合作为外部每 Pod 预算的输入 |
 | `agilepool_tasks_queued` | 任务数 | 粗粒度兜底。单位是任务数，同样的 budget 在 1ms 和 100ms 的任务下含义完全不同 |
 
-> **只要这些指标驱动副本数，Pod 里就必须启用 `WithLittleLawScaling()`。**
-> 默认的扩缩逻辑按积压算，而积压是「当前副本数」的函数：单个饱和 Pod 报出的
-> demand 与它自己的队列成正比，自动扩缩器就会扩出远超到达率所需的 Pod。实测单
-> Pod（100 worker、预算 100）在 6000 任务/秒 × 50ms（Little 定律需要 3 个 Pod）
-> 的负载下，50 个并发生产者时报出 11.5 个 Pod 的 demand，500 个时报出 16 个。
-> 启用 `WithLittleLawScaling()` 后 demand 变成 `到达率 × 服务时长` 加一个饱和
-> 增量，同一套集群模拟从 1 个 Pod 爬到 3 个。
+`workers_demand_littlelaw` 是对外扩缩容信号，直接由测得的到达率和服务时长
+计算，刻意不包含任何内部 worker 定容下限。整数版本的 `workers_target` 仍被
+截断到 `POOL_WORKERS`；旧 `workers_demand` 虽然在容量截断之前发布，但仍包含
+running、饱和和队列压力下限以及整数取整。这些下限对单个池内部定容有用，但
+跨 Pod 求和后，可能让 KEDA 把积压除以每 Pod 预算。原始 gauge 不受内部扩缩模式
+影响；`WithLittleLawScaling()` 仍是默认值，用于保持内部 worker 定容一致。
 
-两个并发度指标的区别只在 Pod 饱和时才显现。`workers_target` 被截断到
-`POOL_WORKERS`，满载的 Pod 只能报出上限，总和就只能以 `capacity / budget`
-为步长往上跳。`workers_demand` 在截断之前发布，报的是真实需求。
+旧版本示例使用 `workers_demand`。保留它用于兼容和看板，但外部自动扩缩容应
+指向 `workers_demand_littlelaw`。
 
 ## 已验证的行为
 
-在单节点 kind 集群 + KEDA 2.21 上，`workers_demand` 触发器的表现与上面的
-算式一致：
+下面的 KEDA 接线在单节点 kind 集群 + KEDA 2.21 上验证过。当时的测量使用旧的
+`workers_demand` gauge；当前仓库的 ScaledObject 已改为读取
+`workers_demand_littlelaw`，新 gauge 的公式、未取整值和低利用率采样由仓库内
+单测覆盖。旧的观测结果是：
 
 - HPA 的 condition 是 `ScalingActive: True — the HPA was able to successfully
   calculate a replica count from external metric
@@ -141,19 +142,15 @@ kubectl -n default run load --rm -it --image=curlimages/curl --restart=Never -- 
 budget 就是 ScaledObject 里的 `targetValue`，含义是"一个 Pod 扛多少并发
 之后再加一个 Pod"。
 
-**它必须小于 `POOL_WORKERS`。** 两个并发度指标都被 worker 上限截断。如果
-budget 等于上限，饱和的 Pod 报出来的正好就是 budget，总和永远不可能超过
-`Pod 数 × budget`，于是**永远不会扩容**。这不是理论上的顾虑：把
-`targetValue` 设成 8、而池的 `POOL_WORKERS` 也是 8，实测就是不扩容。
+使用原始 `workers_demand_littlelaw` 后，它是策略选择，而不是规避截断的手段：
 
-取容量的一半左右，能给突发留出余量：
+- `targetValue = POOL_WORKERS` 让每个 Pod 对齐默认的 0.8 目标利用率，因为
+  余量已经包含在原始值里。
+- 更小的 `targetValue` 会有意留出更多突发余量，并扩出更多副本。
+- 示例对 8 worker 的 Pod 保留 `targetValue: "4"` 以留出额外余量；公式本身两种
+  取值都成立。
 
-| 池配置 | budget |
-| --- | --- | 
-| `POOL_WORKERS=8`，通用 | `4` |
-| `POOL_WORKERS=64`，通用 | `32` |
-| CPU 密集任务，worker 跑满一个核 | `capacity * 0.8` |
-| IO 密集任务，worker 大部分时间在等 | `capacity * 0.3` ~ `capacity * 0.5` |
+旧的 `workers_target` 仍被截断，仍需要旧的 budget 小于容量规则。
 
 ## Pod 侧要满足三件事
 

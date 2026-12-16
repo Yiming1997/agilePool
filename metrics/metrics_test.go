@@ -41,8 +41,8 @@ func TestWriteText(t *testing.T) {
 	}
 	names := []string{"workers_running", "workers_target", "workers_demand", "workers_saturated", "workers_idle", "workers_created_total", "tasks_submitted_total", "tasks_completed_total", "tasks_rejected_total", "tasks_queued", "task_queue_capacity", "worker_capacity", "tasks_pending"}
 	lines := strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n")
-	if len(lines) != 39 || !strings.HasSuffix(out.String(), "\n") {
-		t.Fatalf("expected 39 newline-terminated lines, got %q", out.String())
+	if len(lines) != 42 || !strings.HasSuffix(out.String(), "\n") {
+		t.Fatalf("expected 42 newline-terminated lines, got %q", out.String())
 	}
 	for i, suffix := range names {
 		name := "agilepool_" + suffix
@@ -60,6 +60,18 @@ func TestWriteText(t *testing.T) {
 		if _, err := strconv.ParseInt(fields[1], 10, 64); err != nil {
 			t.Fatal(err)
 		}
+	}
+	littleLawName := "agilepool_workers_demand_littlelaw"
+	if !strings.HasPrefix(lines[39], "# HELP "+littleLawName+" ") ||
+		lines[40] != "# TYPE "+littleLawName+" gauge" {
+		t.Fatalf("incorrect metadata for %s", littleLawName)
+	}
+	littleLawFields := strings.Fields(lines[41])
+	if len(littleLawFields) != 2 || littleLawFields[0] != littleLawName {
+		t.Fatalf("incorrect sample: %q", lines[41])
+	}
+	if _, err := strconv.ParseFloat(littleLawFields[1], 64); err != nil {
+		t.Fatal(err)
 	}
 	// The default worker ceiling is MaxInt64; integer formatting must retain it.
 	if !strings.Contains(out.String(), "agilepool_worker_capacity 9223372036854775807\n") {
@@ -494,11 +506,11 @@ func readGauge(t *testing.T, c *Collector, name string) int64 {
 	return 0
 }
 
-// TestWorkersDemandExceedsTargetWhenCapacityClamps pins the property that
-// makes workers_demand useful to an external autoscaler: when the worker
-// capacity clamps the scaler's decision, the demand still reports how many
-// workers would actually be useful, while the target can only report the
-// ceiling.
+// TestWorkersDemandExceedsTargetWhenCapacityClamps pins the internal-target
+// property of the legacy workers_demand metric: when the worker capacity clamps
+// the scaler's decision, demand still reports how many workers would actually
+// be useful, while target can only report the ceiling. External autoscaling
+// should use workers_demand_littlelaw.
 func TestWorkersDemandExceedsTargetWhenCapacityClamps(t *testing.T) {
 	p := agilepool.NewPool(agilepool.NewConfig(
 		agilepool.WithWorkerNumCapacity(1),

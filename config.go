@@ -81,8 +81,10 @@ type Config struct {
 	backpressureOnly bool
 	// scalingMode selects the formula the scaler uses to size the pool.
 	scalingMode ScalingMode
-	// targetUtilization is the duty cycle Little's law sizes the pool for; it
-	// only applies to ScalingLittleLaw. See WithTargetUtilization.
+	// targetUtilization is the duty cycle Little's law sizes the pool for. It
+	// applies to ScalingLittleLaw and to the raw external Little's law gauge,
+	// which is computed regardless of the internal scaling mode. See
+	// WithTargetUtilization.
 	targetUtilization float64
 	// drainHorizon is the time the scaler aims to spend clearing the current
 	// backlog. The backlog-driven ramp-up target is
@@ -415,19 +417,18 @@ func WithOverflowBuffer() ConfigOption {
 type ScalingMode int
 
 const (
-	// ScalingLittleLaw is the default: the workers needed are
-	// arrivalRate × serviceTime / targetUtilization. The target contains no queue
-	// depth and no worker count, so a backlog that exists only because the pool
-	// is undersized cannot inflate it. It is also the fastest mode measured on
+	// ScalingLittleLaw is the default: the raw formula is
+	// arrivalRate × serviceTime / targetUtilization. That formula contains no
+	// queue depth and no worker count, so a backlog that exists only because the
+	// pool is undersized cannot inflate it. It is also the fastest mode measured on
 	// throughput-bound workloads (30k workers with 5 ms tasks: +5.7%; real pread
-	// IO: +9.8%) and the only one whose demand is meaningful to an external
-	// autoscaler.
+	// IO: +9.8%) and the mode behind the raw external demand gauge.
 	ScalingLittleLaw ScalingMode = iota
 	// ScalingBacklog derives the target from the observed submit and consume
 	// rates, the outstanding backlog and the drain horizon. It reacts quickly to
 	// bursts, but the target grows with the queue depth, which is itself a
-	// function of how few workers are running, so an autoscaler dividing it by a
-	// per-pod budget over-provisions. Select it with WithBacklogScaling.
+	// function of how few workers are running, so using it directly as an
+	// external per-pod signal over-provisions. Select it with WithBacklogScaling.
 	ScalingBacklog
 )
 
@@ -435,17 +436,17 @@ const (
 //
 //	target = ceil(arrivalRate * serviceTime / targetUtilization)
 //
-// The target contains no queue depth and no worker count, so a backlog that
-// exists only because the pool is undersized cannot inflate it.
+// The raw formula contains no queue depth and no worker count, so a backlog
+// that exists only because the pool is undersized cannot inflate it; the
+// internal target still adds the running, saturation and queue-pressure floors.
 //
-// The difference matters when an external autoscaler (KEDA, HPA) divides the
-// pool's demand by a per-pod concurrency budget. The backlog heuristics answer
-// "how many workers would clear this queue within drainHorizon", so a single
-// saturated pod reports a demand proportional to its own queue and the
-// autoscaler provisions far more pods than the arrival rate needs (measured: 16
-// pods for a load Little's law sizes at 3). The Little's law target reports the
-// workers the current arrival rate actually occupies, so the same budget yields
-// the right replica count.
+// The difference matters for the internal worker target. The backlog heuristics
+// answer "how many workers would clear this queue within drainHorizon", so a
+// single saturated pod's internal target becomes proportional to its own queue
+// and over-provisions if used as an external per-pod signal (measured: 16 pods
+// for a load Little's law sizes at 3). The Little's law target reports the
+// workers the current arrival rate actually occupies, so its internal target
+// stays consistent with the raw external gauge, GetScalerLittleLawDemand.
 //
 // The trade-off is burst behaviour: without the drain target the pool grows to
 // the arrival rate rather than to "clear the queue within drainHorizon", so a
@@ -465,10 +466,9 @@ func WithLittleLawScaling() ConfigOption {
 // WithBacklogScaling selects the backlog heuristics instead of Little's law.
 //
 // Use it when the pool should drain a queue as fast as it can rather than run at
-// a steady duty cycle: the target then follows the drain horizon and the
-// outstanding backlog, which reacts sooner to a burst but also grows with the
-// queue and therefore over-provisions when an autoscaler divides it by a
-// per-pod budget.
+// a steady duty cycle: the internal target then follows the drain horizon and
+// the outstanding backlog, which reacts sooner to a burst but also grows with
+// the queue. The raw external gauge is unaffected.
 func WithBacklogScaling() ConfigOption {
 	return func(c *Config) {
 		c.scalingMode = ScalingBacklog
@@ -480,7 +480,8 @@ func WithBacklogScaling() ConfigOption {
 // any variance produces a standing queue. A value of 0.8 asks for λW/0.8
 // workers, leaving 20% headroom. Non-positive or >1 values are ignored.
 //
-// This option only affects ScalingLittleLaw.
+// This option affects ScalingLittleLaw and the raw external Little's law
+// demand gauge, which is computed regardless of the internal scaling mode.
 func WithTargetUtilization(utilization float64) ConfigOption {
 	return func(c *Config) {
 		if utilization > 0 && utilization <= 1 {

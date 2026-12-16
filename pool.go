@@ -52,6 +52,25 @@ const (
 	maxAutoShards = 32
 )
 
+const (
+	// serviceTimeSampleStride is the fallback sampling interval for workers:
+	// every eighth task records its duration. Slow tasks and staleness requests
+	// override it through serviceSampleFlags.
+	serviceTimeSampleStride = 8
+
+	// serviceTimeSampleEveryTaskThreshold is the service duration above which
+	// workers record every task. Two clock reads are negligible for a task this
+	// long, while fine-grained sampling keeps the service-time window fresh.
+	serviceTimeSampleEveryTaskThreshold = time.Millisecond
+)
+
+// serviceSampleFlags are shared by the scaler and workers. They live in one
+// atomic word so the per-task hot path needs a single load.
+const (
+	serviceSampleFlagEveryTask uint32 = 1 << iota
+	serviceSampleFlagRequested
+)
+
 // WorkMode controls how submission behaves when the pool cannot accept a task
 // immediately.
 type WorkMode int8
@@ -183,12 +202,18 @@ type Pool struct {
 	serviceIdx uint64
 	// serviceSampleAt is the unix-nanosecond timestamp of the newest sample.
 	serviceSampleAt int64
-	// serviceTimeMaxAge is how long a sample stays valid. A sample older than
-	// the statistics window describes a load the pool is no longer serving.
+	// serviceTimeMaxAge is the base freshness window. measureServiceTime expands
+	// it to the sampling stride times the slow-task median so a sample does not
+	// expire between stride boundaries.
 	serviceTimeMaxAge time.Duration
 	// serviceScratch is the scaler-side scratch buffer for reading the ring;
 	// it is guarded by statMu.
 	serviceScratch []int64
+	// serviceSampleFlags are written by the scaler and consumed by workers.
+	// serviceSampleFlagEveryTask requests every-task sampling for slow work;
+	// serviceSampleFlagRequested asks for one sample before the current
+	// measurement can expire. Workers clear the request bit when they use it.
+	serviceSampleFlags atomic.Uint32
 
 	// lastZeroConsumeScale is the timestamp of the last growth step taken by
 	// the zero-consume fallback in scaleIfNeeded; accessed only by the scaler
@@ -198,29 +223,31 @@ type Pool struct {
 	// scalerTarget is the worker count the scaler last decided the pool
 	// should have. The scaler computes it from the submit/consume medians and
 	// the measured service time, clamps it to the outstanding backlog and to
-	// the worker capacity, and then spawns the difference. The value is
-	// published so that an external autoscaler can consume the pool's own
-	// decision instead of re-deriving it from raw queue depth.
+	// the worker capacity, and then spawns the difference. It is the pool's
+	// internal worker-sizing decision; external autoscaling should consume
+	// scalerLittleLawDemand.
 	//
 	// It is written only by the scaler goroutine and read by anyone, so it is
 	// accessed atomically. A value of 0 means the scaler has not observed any
 	// work yet, or the pool is idle.
 	scalerTarget atomic.Int64
 
-	// scalerDemand is the worker count the scaler computed before the worker
-	// capacity clamped it. The backlog clamp still applies: a worker runs one
-	// task at a time, so more workers than pending tasks is meaningless. The
-	// capacity clamp is the one that hides information, because a saturated
-	// pool reports the same target as a pool sitting exactly at its limit.
-	//
-	// An external autoscaler needs the unclamped value to know how far the
-	// pool wants to grow. Without it, a saturated pod can only report "I am
-	// at my ceiling", which is the same value for every pod that is full and
-	// hides how many more workers would actually be useful.
+	// scalerDemand is the pool's internal worker target before the worker
+	// capacity clamp. It still includes the running-worker, saturation and
+	// queue-pressure floors and the integer rounding; it is published for
+	// compatibility and observability of that internal decision. For external
+	// autoscaling use scalerLittleLawDemand.
 	//
 	// Like scalerTarget, it is written only by the scaler goroutine and read
 	// atomically.
 	scalerDemand atomic.Int64
+	// scalerLittleLawDemand is the unrounded, per-pod Little's law demand:
+	// arrivalRate * serviceTime / targetUtilization. Unlike scalerDemand it
+	// contains no running-worker, saturation, queue/backlog or capacity floor,
+	// and it is stored as float64 bits so external autoscalers receive the
+	// value before integer rounding. A zero value means there is no service
+	// time measurement yet.
+	scalerLittleLawDemand atomic.Uint64
 	// blockedSubmitters counts the submitters currently waiting for room in the
 	// handoff queue. It is the only signal that the pool is saturated when the
 	// queue is too short to hold a backlog.
@@ -847,7 +874,29 @@ func (p *Pool) queuedTasks() int64 {
 	return int64(p.GetTaskQueueLen()) + p.taskBuf.Len()
 }
 
-// littleLawTarget implements Little's law for the pool's worker count:
+// littleLawRawTarget returns the unrounded Little's law demand per pod:
+//
+//	demand = arrivalRate * serviceTime / targetUtilization
+//
+// It deliberately applies no rounding, running-worker floor, saturation bump,
+// queue/backlog floor or capacity clamp. It is zero until both an arrival-rate
+// window and a fresh service-time measurement exist.
+func (p *Pool) littleLawRawTarget(submitMed float64, serviceTime time.Duration) float64 {
+	if serviceTime <= 0 || submitMed <= 0 {
+		return 0
+	}
+	window := p.config.statsSamplePeriod.Seconds()
+	if window <= 0 {
+		return 0
+	}
+	utilization := p.config.targetUtilization
+	if utilization <= 0 || utilization > 1 {
+		utilization = 1
+	}
+	return submitMed / window * serviceTime.Seconds() / utilization
+}
+
+// littleLawTarget implements Little's law for the pool's internal worker count:
 //
 //	target = ceil(arrivalRate * serviceTime / targetUtilization)
 //
@@ -870,12 +919,7 @@ func (p *Pool) littleLawTarget(submitMed float64, serviceTime time.Duration, run
 	if window <= 0 {
 		return running
 	}
-	utilization := p.config.targetUtilization
-	if utilization <= 0 || utilization > 1 {
-		utilization = 1
-	}
-	raw := submitMed / window * serviceTime.Seconds()
-	target := int64(math.Ceil(raw / utilization))
+	target := int64(math.Ceil(p.littleLawRawTarget(submitMed, serviceTime)))
 	if target < running {
 		// The pool never kills workers, so asking for fewer than are running
 		// would only stop growth for a tick.
@@ -888,10 +932,10 @@ func (p *Pool) littleLawTarget(submitMed float64, serviceTime time.Duration, run
 // waiting for a worker. Little's law alone cannot see saturation: with
 // backpressure it only measures the arrival rate it accepts, so a saturated pod
 // and a correctly sized one report the same target. The bump is a fraction of
-// the current size, not of the queue depth, so an external autoscaler can keep
-// adding capacity until the queues drain without the demand jumping to "enough
-// workers to clear the whole backlog". It returns 0 when nothing is queued or no
-// worker is running.
+// the current size, not of the queue depth, so the internal target can keep
+// adding capacity until the queues drain without jumping to "enough workers to
+// clear the whole backlog". The raw external gauge does not include this bump.
+// It returns 0 when nothing is queued or no worker is running.
 func (p *Pool) littleLawBump(running int64) int64 {
 	return p.littleLawBumpFor(running, p.queuedTasks())
 }
@@ -995,6 +1039,8 @@ func (p *Pool) scaleIfNeeded() {
 	// drain target is then skipped, and Little's law falls back to the
 	// outstanding backlog, instead of sizing the pool from a guess.
 	serviceTime := p.measureServiceTime()
+	p.scalerLittleLawDemand.Store(math.Float64bits(p.littleLawRawTarget(submitMed, serviceTime)))
+	p.updateServiceTimeSampling(serviceTime)
 
 	bufDepth := p.taskBuf.Len()
 
@@ -1170,24 +1216,20 @@ func (p *Pool) scaleIfNeeded() {
 		target = totalBacklog
 	}
 
-	// The demand is the worker count before the capacity clamp. The backlog
-	// clamp above stays, because a worker processes one task at a time and
-	// more workers than pending tasks cannot help. The capacity clamp is the
-	// one that hides information: a saturated pool reports the same target as
-	// a pool sitting exactly at its limit. Publishing the demand before the
-	// clamp lets an external autoscaler see how much further the pool wants
-	// to grow.
+	// scalerDemand is the legacy internal worker target before the capacity
+	// clamp. The backlog clamp above stays because a worker processes one task
+	// at a time. The capacity clamp still hides information for this internal
+	// value; the raw external gauge is published separately from
+	// littleLawRawTarget.
 	p.scalerDemand.Store(target)
 
 	if target > p.capacity {
 		target = p.capacity
 	}
 
-	// Publish the decision before the early return below: a tick that decides
-	// the pool is already large enough is still a decision, and an external
-	// autoscaler needs to see it to know that the pool is not asking for more
-	// workers. The published value is the clamped target, so it never exceeds
-	// the outstanding backlog or the configured capacity.
+	// Publish the internal decision before the early return below: a tick that
+	// decides the pool is already large enough is still a decision. The value
+	// is clamped to the outstanding backlog and the configured capacity.
 	p.scalerTarget.Store(target)
 
 	if target <= running {
@@ -1281,12 +1323,6 @@ func (p *Pool) measureServiceTime() time.Duration {
 	if last == 0 {
 		return 0
 	}
-	// A sample older than the statistics window describes a load the pool is
-	// no longer serving, so it is not a measurement of the current service
-	// time.
-	if time.Since(time.Unix(0, last)) > p.serviceTimeMaxAge {
-		return 0
-	}
 
 	p.statMu.Lock()
 	buf := p.serviceScratch[:0]
@@ -1302,7 +1338,58 @@ func (p *Pool) measureServiceTime() time.Duration {
 		return 0
 	}
 	slices.Sort(buf)
-	return time.Duration(buf[len(buf)/2])
+	median := time.Duration(buf[len(buf)/2])
+
+	// A sample older than the statistics window describes a load the pool is
+	// no longer serving. The window has to cover the interval between two
+	// recorded samples as well: a slow task sampled once per stride takes
+	// stride*median of task time, and a partially utilised worker takes longer
+	// in wall-clock time. The adaptive floor covers the former; the scaler's
+	// sample requests cover the latter.
+	maxAge := p.serviceTimeMaxAge
+	if adaptive := serviceTimeSampleStride * median; adaptive > maxAge {
+		maxAge = adaptive
+	}
+	// Samples can arrive while the ring is being read. Use the newest timestamp
+	// so concurrent completions do not make a fresh measurement look expired.
+	if newer := atomic.LoadInt64(&p.serviceSampleAt); newer > last {
+		last = newer
+	}
+	if time.Since(time.Unix(0, last)) > maxAge {
+		return 0
+	}
+	return median
+}
+
+// updateServiceTimeSampling tells workers how to keep the service-time ring
+// representative. Slow tasks are sampled every task because two clock reads
+// are negligible next to their duration. Independently, when the newest sample
+// is older than half the static freshness window, workers are asked for
+// another sample. That prevents a low-utilisation pod from reporting "no
+// measurement" merely because each worker takes a long time to reach its next
+// stride boundary.
+func (p *Pool) updateServiceTimeSampling(serviceTime time.Duration) {
+	last := atomic.LoadInt64(&p.serviceSampleAt)
+	requested := last == 0 || time.Since(time.Unix(0, last)) > p.serviceTimeMaxAge/2
+	slow := serviceTime > 0 && serviceTime >= serviceTimeSampleEveryTaskThreshold
+
+	for {
+		old := p.serviceSampleFlags.Load()
+		next := old
+		if serviceTime > 0 {
+			if slow {
+				next |= serviceSampleFlagEveryTask
+			} else {
+				next &^= serviceSampleFlagEveryTask
+			}
+		}
+		if requested {
+			next |= serviceSampleFlagRequested
+		}
+		if next == old || p.serviceSampleFlags.CompareAndSwap(old, next) {
+			return
+		}
+	}
 }
 
 // getMedianRates returns the median value of each counters over the last
@@ -1470,9 +1557,10 @@ func (p *Pool) GetScalerTarget() int64 {
 // A demand above GetCapacity means the pool wants more workers than it is
 // allowed to run. GetScalerTarget reports the same situation as the capacity
 // ceiling, so it cannot tell "just at the limit" apart from "far above the
-// limit". An external autoscaler that sums this value across pods and
-// divides it by a per-pod concurrency budget obtains the desired pod count
-// without the ceiling hiding part of the demand.
+// limit". This is the scaler's internal target, including the running-worker,
+// saturation and queue-pressure floors. For an external autoscaler use
+// GetScalerLittleLawDemand, which publishes the raw Little's law value without
+// those floors or integer rounding.
 //
 // The scaler writes the value from its own goroutine and the getter may be
 // called from any goroutine, so the read is atomic. The value is a snapshot:
@@ -1480,6 +1568,20 @@ func (p *Pool) GetScalerTarget() int64 {
 // default).
 func (p *Pool) GetScalerDemand() int64 {
 	return p.scalerDemand.Load()
+}
+
+// GetScalerLittleLawDemand returns the unrounded per-pod Little's law demand:
+//
+//	arrivalRate * serviceTime / targetUtilization
+//
+// It contains no running-worker floor, saturation bump, queue/backlog floor or
+// worker-capacity clamp. It is intended for external autoscalers; for the
+// pool's internal integer worker target use GetScalerTarget / GetScalerDemand.
+// The value is zero until both an arrival-rate window and a fresh service-time
+// measurement exist. Reads are atomic and are snapshots of the scaler's most
+// recent tick.
+func (p *Pool) GetScalerLittleLawDemand() float64 {
+	return math.Float64frombits(p.scalerLittleLawDemand.Load())
 }
 
 // GetPendingTaskCount returns unfinished tasks, including queued tasks,

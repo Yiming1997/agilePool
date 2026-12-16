@@ -38,7 +38,7 @@
 - **Graceful shutdown** — `Wait` blocks until all in-flight tasks complete; `Close` stops new submissions.
 - **Custom logger** — plug any `Printf`/`Println` implementation (e.g. `zap.SugaredLogger`).
 - **Lifecycle hooks** — `hook.NewHooks()` dispatches Submitted / Enqueued / Started / Completed / PoolClosed callbacks, with an optional Rejected extension; panicking callbacks are isolated and logged.
-- **Prometheus metrics** — the optional `metrics` package exposes thirteen pool statistics in text format 0.0.4, including the scaler's own target and demand.
+- **Prometheus metrics** — the optional `metrics` package exposes fourteen pool statistics in text format 0.0.4, including the scaler's internal target and the raw Little's law demand for external autoscaling.
 
 ## Installation
 
@@ -107,7 +107,7 @@ defer pool.Close()
 | `WithStatsSamplePeriod` | `100ms` | Rate-statistics sampling interval. |
 | `WithStatsWindowSize` | `10` | Number of sliding windows for median calculation; also the size of the service-time ring. |
 | `WithScalerPeriod` | `10ms` | How often the scaler evaluates whether to spawn workers. |
-| `WithTargetUtilization` | `0.8` | Duty cycle Little's law targets, in (0, 1]. Little's law mode only. |
+| `WithTargetUtilization` | `0.8` | Duty cycle Little's law targets, in (0, 1]. Applies to Little's law mode and the raw external Little's law gauge, regardless of internal scaling mode. |
 | `WithBacklogScaling` / `WithLittleLawScaling` | Little's law | Selects the scaling formula; Little's law is the default and `WithBacklogScaling()` opts into the backlog heuristics. |
 | `WithBacklogDecayFactor` | `0.3` | Weight (0–1) for backlog in the scaler target formula. Higher values make the scaler more aggressive at draining queues. Backlog mode only. |
 | `WithDrainHorizon` | `15ms` | Time the scaler aims to spend clearing the current backlog. The backlog-driven ramp-up target is `ceil(queuedTasks × serviceTime / drainHorizon)`, the number of workers that can finish the queued work within that time. Shorter horizons ramp up harder and cost more peak workers. Backlog mode only. |
@@ -239,11 +239,12 @@ The scaler is the core mechanism that keeps the worker count aligned with the su
 target = ceil(arrivalRate × serviceTime / targetUtilization)
 ```
 
-`arrivalRate` is the submit median of the last statistics window scaled to per second, and `serviceTime` is the median duration of recently finished tasks — measured per task into a lock-free ring (one task in eight) and ignored when the newest sample is older than one statistics window. `targetUtilization` (default 0.8) leaves 20% headroom, because at exactly λW any arrival or service-time variance turns into a standing queue.
+`arrivalRate` is the submit median of the last statistics window scaled to per second, and `serviceTime` is the median duration of recently finished tasks — measured per task into a lock-free ring. Short tasks use an eight-task sampling stride; slow tasks are sampled every task and the scaler requests a refresh before the freshness window can expire. `targetUtilization` (default 0.8) leaves 20% headroom, because at exactly λW any arrival or service-time variance turns into a standing queue.
 
-The target contains **no queue depth and no worker count**, so a backlog that exists only because the pool is undersized cannot inflate it and a scale-up cannot feed back on the next decision. That is what makes it safe to publish: `GetScalerTarget()` returns the clamped value and `GetScalerDemand()` the value from before the capacity clamp, so an external autoscaler can divide the demand by a per-pod concurrency budget (see [Autoscaling with KEDA](#autoscaling-with-keda)).
+The raw Little's law value contains **no queue depth and no worker count** and is published for external autoscaling as `GetScalerLittleLawDemand()` and `agilepool_workers_demand_littlelaw`. It is unrounded and has no running-worker, saturation, queue/backlog or capacity floor. The internal worker target still applies those floors: `GetScalerTarget()` returns the clamped target and `GetScalerDemand()` the internal value before the capacity clamp (see [Autoscaling with KEDA](#autoscaling-with-keda)).
 
-Two corrections apply on top of the raw formula:
+The internal target applies two additional corrections on top of the raw
+formula; they do not change the raw external gauge:
 
 - **Saturation bump** — while tasks are waiting for a worker, the target is raised to at least `running + max(running/2, 1)`. Little's law only measures the arrival rate the pool *accepts*, so a saturated pod and a correctly sized pod would otherwise report the same demand.
 - **Blocked-submitter floor** — a submitter waiting for room in the handoff queue means work is offered faster than the pool takes it, even when the queue is too short to show a backlog. The floor asks for `running + max(running/2, blockedSubmitters)`.
@@ -289,7 +290,7 @@ This means:
 ### Applied to both modes
 
 - **Backlog clamp** — the target never exceeds `pendingTasks`: a worker runs one task at a time, so more workers than outstanding tasks cannot help.
-- **Capacity clamp** — the target never exceeds `capacity`; `GetScalerDemand()` publishes the value from before this clamp, so a saturated pool can still say how much further it wants to grow.
+- **Capacity clamp** — the internal target never exceeds `capacity`; `GetScalerDemand()` publishes the internal target from before this clamp. The raw external gauge ignores the capacity, queue and running-worker floors entirely.
 - **Queue-pressure floor** — once the pool has measured a service time and already runs at half its capacity or more, a pending backlog raises the target by a bounded step so it reaches the ceiling instead of settling at the current throughput. With the default unbounded capacity this floor never engages.
 - **Exit compensation** — the spawn count adds the worker exits expected during the next tick (`exitMed`), and is re-checked under lock for thread safety before spawning.
 
@@ -365,7 +366,7 @@ pool.SetHook(h)
 
 ## Prometheus metrics
 
-The optional `metrics` package exposes thirteen pool statistics using Prometheus text
+The optional `metrics` package exposes fourteen pool statistics using Prometheus text
 format 0.0.4. Task counters live in an opt-in `Collector` with no additional dependencies.
 Register its callbacks alongside your own hooks before the first submission:
 
@@ -395,7 +396,8 @@ The example uses NONBLOCK and returns 503 for rejected tasks, 202 for accepted t
 | --- | --- | --- |
 | `agilepool_workers_running` | gauge | Workers counted as running, including fetching tasks and warm workers parked on the wake channel; excludes workers in the idle container. |
 | `agilepool_workers_target` | gauge | Workers the adaptive scaler wants this pool to have, clamped to the backlog and the worker capacity. |
-| `agilepool_workers_demand` | gauge | Workers the adaptive scaler wants, before the worker capacity clamp. Equal to `workers_target` until the capacity binds. |
+| `agilepool_workers_demand` | gauge | Internal worker target before the capacity clamp; includes the running, saturation and queue-pressure floors. |
+| `agilepool_workers_demand_littlelaw` | gauge | Unrounded per-pod `arrivalRate × serviceTime / targetUtilization`, with no running, saturation, queue/backlog or capacity floor. Zero until a service-time measurement exists. |
 | `agilepool_workers_saturated` | gauge | 1 when the scaler demand exceeds the worker capacity, 0 otherwise. |
 | `agilepool_workers_idle` | gauge | Workers parked for reuse: the idle container plus warm workers on the wake channel. A warm worker is counted here and in `workers_running`. |
 | `agilepool_workers_created_total` | counter | Lifetime worker struct allocations, not goroutine starts. |
@@ -457,24 +459,21 @@ for upstream, collector-disabled, and collector-enabled measurements.
 
 ## Autoscaling with KEDA
 
-The pool already knows how many workers it wants. `GetScalerTarget()` and
-`GetScalerDemand()` publish that decision, and KEDA's built-in `metrics-api`
-scaler reads it straight from the pod endpoints — no Prometheus server and no
-metrics adapter involved.
+The pool publishes its raw Little's law demand through
+`GetScalerLittleLawDemand()` and the metrics endpoint. KEDA's built-in
+`metrics-api` scaler reads it straight from the pod endpoints — no Prometheus
+server and no metrics adapter involved.
 
-> **Little's law sizing is the default.** `GetScalerTarget()` and
-> `GetScalerDemand()` publish `arrivalRate × serviceTime / targetUtilization`,
-> which contains no queue depth and no worker count, so a backlog that exists
-> only because the pool is undersized cannot inflate it. KEDA can divide that
-> demand by a per-pod concurrency budget directly: measured with a 100-worker pod
-> and a 100-worker budget, a load Little's law sizes at 3 pods climbs 1 → 3,
-> where the backlog heuristics made a single saturated pod report 11.5–16 pods.
+> **Little's law sizing is the default.** The external value is
+> `arrivalRate × serviceTime / targetUtilization`, unrounded and without the
+> internal running-worker, saturation, queue/backlog or capacity floors. A
+> backlog that exists only because the pool is undersized therefore cannot
+> inflate it, and KEDA can divide it by a per-pod concurrency budget directly.
 >
 > The backlog heuristics stay available with `WithBacklogScaling()` for a pool
 > that must drain a queue as fast as possible rather than run at a steady duty
-> cycle. They grow the target with the queue depth, which is itself a function of
-> how few workers are running, so dividing that demand by a per-pod budget
-> over-provisions.
+> cycle. They affect the internal worker target; the raw external gauge remains
+> the unrounded Little's law value.
 >
 > ```go
 > pool := agilepool.NewPool(agilepool.NewConfig(
@@ -503,24 +502,24 @@ spec:
       metadata:
         url: http://my-service.default.svc.cluster.local:8080/metrics
         format: prometheus
-        valueLocation: agilepool_workers_demand
+        valueLocation: agilepool_workers_demand_littlelaw
         aggregateFromKubeServiceEndpoints: "true"
         aggregationType: sum
         targetValue: "4"
 ```
 
 `targetValue` is the concurrency budget of one pod: how many workers a pod
-should carry before another pod is added. **It must stay below the pool's
-worker capacity**, and the capacity itself should stay below the container's
-CPU budget for the task mix. With a budget equal to the capacity every pod runs
-at exactly its ceiling, so the deployment keeps one pod of headroom and never
-settles.
+should carry before another pod is added. With the raw gauge it is a policy
+choice rather than a clamping workaround. `targetValue = POOL_WORKERS` sizes a
+pod for the default 0.8 utilization target, because the headroom is already in
+the gauge; a lower value deliberately adds burst headroom and buys more
+replicas.
 
-With Little's law sizing the published demand is raised to `running +
-running/2` whenever tasks are waiting for a worker, so a saturated pod reports
-a demand above its worker capacity: that is the signal KEDA needs to add a
-replica. Without it, a saturated pod and a correctly sized pod report the same
-demand and the deployment never scales out.
+The legacy `workers_demand`/`workers_target` metrics still add the internal
+running, saturation and queue-pressure floors, so they are not the right input
+for an external per-pod budget. If admission is throttled by a bounded queue,
+pair the raw gauge with a saturation or queue-depth trigger: the accepted
+arrival rate alone can then undercount the offered load.
 
 This targets short IO-bound tasks. While such a task waits, the pod burns
 almost no CPU, so a CPU-based HPA never scales out even while the backlog

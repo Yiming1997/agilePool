@@ -38,7 +38,7 @@
 - **优雅关闭** — `Wait` 等待所有运行中任务完成；`Close` 停止接收新任务。
 - **自定义 Logger** — 可接入任何实现了 `Printf`/`Println` 的日志库（如 `zap.SugaredLogger`）。
 - **生命周期钩子** — `hook.NewHooks()` 分发 Submitted / Enqueued / Started / Completed / PoolClosed 回调，并支持可选的 Rejected 扩展；回调 panic 会被隔离并记录日志。
-- **Prometheus 指标** — 可选的 `metrics` 包以文本格式 0.0.4 暴露十三个池指标，包含 scaler 自己的 target 与 demand。
+- **Prometheus 指标** — 可选的 `metrics` 包以文本格式 0.0.4 暴露十四个池指标，包含 scaler 内部 target 与供外部扩缩容使用的原始 Little 定律 demand。
 
 ## 安装
 
@@ -107,7 +107,7 @@ defer pool.Close()
 | `WithStatsSamplePeriod` | `100ms` | 速率统计采样间隔。 |
 | `WithStatsWindowSize` | `10` | 用于中位数计算的滑动窗口数量，同时也是服务时长环形缓冲的大小。 |
 | `WithScalerPeriod` | `10ms` | 扩缩容器的检查周期。 |
-| `WithTargetUtilization` | `0.8` | Little 定律的目标利用率，取值 (0, 1]；仅 Little 定律模式生效。 |
+| `WithTargetUtilization` | `0.8` | Little 定律的目标利用率，取值 (0, 1]；作用于 Little 定律模式和对外原始 Little 定律 gauge，与内部扩缩模式无关。 |
 | `WithBacklogScaling` / `WithLittleLawScaling` | Little 定律 | 选择扩缩公式；默认是 Little 定律，`WithBacklogScaling()` 切回积压启发式。 |
 | `WithBacklogDecayFactor` | `0.3` | 积压在扩缩公式中的权重（0–1）。值越大，扩容越激进。仅积压模式生效。 |
 | `WithDrainHorizon` | `15ms` | 清空当前积压的目标时间。积压驱动的爬坡目标为 `ceil(queuedTasks × serviceTime / drainHorizon)`，即能在该时间内干完排队任务所需的 worker 数。值越小爬坡越猛、峰值越高。仅积压模式生效。 |
@@ -239,11 +239,11 @@ Scaler 是整个池的核心调度机制，每 **`scalerPeriod`**（默认 10ms�
 target = ceil(到达率 × 服务时长 / 目标利用率)
 ```
 
-到达率是最近一个统计窗口 submit 中位数换算成的每秒值；服务时长是最近完成任务的耗时中位数——按任务逐个写入无锁环形缓冲（每 8 个任务采样 1 个），最新样本超过一个统计窗口则视为未测到。目标利用率（默认 0.8）留出 20% 余量，因为正好在 λW 时，任何到达或服务时长波动都会变成常驻队列。
+到达率是最近一个统计窗口 submit 中位数换算成的每秒值；服务时长是最近完成任务的耗时中位数——按任务逐个写入无锁环形缓冲。短任务用每 8 个任务一次的采样步长；慢任务每个任务都采样，scaler 还会在新鲜窗口过期前请求补采。目标利用率（默认 0.8）留出 20% 余量，因为正好在 λW 时，任何到达或服务时长波动都会变成常驻队列。
 
-这个目标**既不含队列深度，也不含 worker 数**，所以「因为人不够而形成的积压」无法反过来抬高它，一次扩容也不会影响下一次决策。这正是它适合对外发布的原因：`GetScalerTarget()` 返回截断后的值，`GetScalerDemand()` 返回容量截断之前的值，外部自动扩缩容可以直接把 demand 除以每 Pod 并发预算（见[用 KEDA 做自动扩缩容](#用-keda-做自动扩缩容)）。
+这个原始 Little 定律值**既不含队列深度，也不含 worker 数**，通过 `GetScalerLittleLawDemand()` 和 `agilepool_workers_demand_littlelaw` 对外发布。它不取整，也不带 running-worker、饱和、队列/积压或容量下限。内部 worker 目标仍会套用这些下限：`GetScalerTarget()` 返回截断后的值，`GetScalerDemand()` 返回内部目标在容量截断之前的值（见[用 KEDA 做自动扩缩容](#用-keda-做自动扩缩容)）。
 
-在原始公式之上还有两个修正：
+内部目标在原始公式之上还有两个修正（不影响对外原始 gauge）：
 
 - **饱和上浮** — 只要有任务在排队等 worker，目标至少抬到 `running + max(running/2, 1)`。Little 定律只能测到池子**接受**的到达率，否则饱和的 Pod 和大小正好的 Pod 会报出同样的 demand。
 - **阻塞提交者下限** — 有提交方在等队列空位，说明任务来得比池子收得快，即使队列太短、看不出积压。此时目标至少为 `running + max(running/2, 阻塞提交者数)`。
@@ -289,7 +289,7 @@ backlogTarget = (submitMed + waiting × dynamicDecay) × runningAvg / consumeMed
 ### 两种模式都会做的收尾
 
 - **积压截断** — 目标不超过 `pendingTasks`：一个 worker 同时只跑一个任务，worker 多于未完成任务数没有意义。
-- **容量截断** — 目标不超过 `capacity`；`GetScalerDemand()` 发布的是这一步之前的值，所以饱和的池子仍能表达「还想再涨多少」。
+- **容量截断** — 内部目标不超过 `capacity`；`GetScalerDemand()` 发布的是内部目标在这一步之前的值。对外的原始 gauge 完全不含容量、队列和 running-worker 下限。
 - **队列压力下限** — 当池子已测到服务时长、且已经跑到容量的一半以上时，只要还有积压，就按有上限的一步抬高目标，让它顶到上限而不是停在当前吞吐上。默认无上限容量下这个下限不会生效。
 - **退出补偿** — 实际拉起数量会加上下一跳预期退出的 worker 数（`exitMed`），并在持锁状态下二次确认防止超容。
 
@@ -365,7 +365,7 @@ pool.SetHook(h)
 
 ## Prometheus 指标
 
-可选的 `metrics` 包使用 Prometheus 文本格式 0.0.4 暴露十三个指标，
+可选的 `metrics` 包使用 Prometheus 文本格式 0.0.4 暴露十四个指标，
 不新增第三方依赖。任务计数保存在按需启用的 `Collector` 中，
 请在首次提交任务前，将其回调与用户回调注册到同一个 dispatcher：
 
@@ -395,7 +395,8 @@ mux.Handle("/metrics", metrics.Handler(collector))
 | --- | --- | --- |
 | `agilepool_workers_running` | gauge | 计入运行中的 worker，包含取任务阶段和停在唤醒 channel 上的热备 worker；不含空闲容器中的 worker。 |
 | `agilepool_workers_target` | gauge | 自适应 scaler 认为这个池应该拥有的 worker 数，已按积压任务数和 worker 上限截断。 |
-| `agilepool_workers_demand` | gauge | 自适应 scaler 想要的 worker 数，尚未按 worker 上限截断；上限没生效时与 `workers_target` 相同。 |
+| `agilepool_workers_demand` | gauge | 容量截断之前的内部 worker 目标；包含 running、饱和和队列压力下限。 |
+| `agilepool_workers_demand_littlelaw` | gauge | 未取整的单 Pod `到达率 × 服务时长 / 目标利用率`；不含 running、饱和、队列/积压和容量下限。尚未测到服务时长时为 0。 |
 | `agilepool_workers_saturated` | gauge | scaler 的需求超过 worker 上限时为 1，否则为 0。 |
 | `agilepool_workers_idle` | gauge | 等待复用的 worker：空闲容器 + 唤醒 channel 上的热备 worker。热备 worker 同时计入本指标和 `workers_running`。 |
 | `agilepool_workers_created_total` | counter | 累计分配的 worker 对象数，不是 goroutine 启动次数。 |
@@ -447,19 +448,18 @@ queued 是并发环境下的队列占用快照，不能当作全部“尚未开�
 
 ## 用 KEDA 做自动扩缩容
 
-池本来就知道自己想要多少 worker。`GetScalerTarget()` 和 `GetScalerDemand()`
-把这个决策发布出来，KEDA 内置的 `metrics-api` scaler 可以直接从各个 Pod 的
-端点读它——既不需要 Prometheus，也不需要自定义指标适配器。
+池通过 `GetScalerLittleLawDemand()` 和 `/metrics` 发布原始 Little 定律
+demand。KEDA 内置的 `metrics-api` scaler 可以直接从各个 Pod 的端点读它——
+既不需要 Prometheus，也不需要自定义指标适配器。
 
-> **默认就是 Little 定律定容。** `GetScalerTarget()` / `GetScalerDemand()` 报出
-> `到达率 × 服务时长 / 目标利用率`，其中既不含队列深度、也不含 worker 数，所以
-> "因为人不够而形成的积压"无法反过来抬高目标。KEDA 可以直接把它除以每 Pod 的
-> 并发预算：实测单 Pod（100 worker、预算 100）在 Little 定律只需要 3 个 Pod 的负载下
-> **从 1 爬到 3**，而用 backlog 启发式会报出 11.5–16 个 Pod。
+> **默认就是 Little 定律定容。** 对外值是
+> `到达率 × 服务时长 / 目标利用率`，未取整，且不含内部 running-worker、饱和、
+> 队列/积压和容量下限。因此「因为人不够而形成的积压」无法反过来抬高它，KEDA
+> 可以直接把它除以每 Pod 的并发预算。
 >
 > 需要"尽快清空队列"而不是"稳态按到达率运转"的池子，可以用
-> `WithBacklogScaling()` 切回 backlog 启发式；它会随队列深度增长目标，而队列深度
-> 又随副本不足而增长，因此不适合直接驱动扩缩容。
+> `WithBacklogScaling()` 切回 backlog 启发式；它只影响内部 worker 目标，对外的
+> 原始 Little 定律 gauge 保持不变。
 >
 > ```go
 > pool := agilepool.NewPool(agilepool.NewConfig(
@@ -488,21 +488,21 @@ spec:
       metadata:
         url: http://my-service.default.svc.cluster.local:8080/metrics
         format: prometheus
-        valueLocation: agilepool_workers_demand
+        valueLocation: agilepool_workers_demand_littlelaw
         aggregateFromKubeServiceEndpoints: "true"
         aggregationType: sum
         targetValue: "4"
 ```
 
 `targetValue` 是单个 Pod 的并发预算：一个 Pod 扛多少并发之后再加一个 Pod。
-**它必须小于池的 worker 上限**，而 worker 上限本身应当低于容器的 CPU 预算所
-能支撑的并发。如果 budget 等于上限，每个 Pod 都正好跑在上限上，部署会永远保留
-一个 Pod 的余量、无法收敛。
+使用原始 Little 定律 gauge 后，它是策略选择而不是规避截断的手段：
+`targetValue = POOL_WORKERS` 会让每个 Pod 对齐默认的 0.8 目标利用率（余量已经
+包含在 gauge 里）；更小的值会有意留出更多突发余量并扩出更多副本。
 
-在 Little 定律模式下，只要有任务在排队等 worker，发布的 demand 就会被抬到
-`running + running/2`，因此饱和的 Pod 会报出超过 worker 上限的 demand——这正是
-KEDA 扩容所需的信号。没有它，一个饱和的 Pod 和一个大小正好的 Pod 报出同样的
-demand，部署永远不会扩容。
+旧的 `workers_demand` / `workers_target` 仍带有内部 running、饱和和队列压力
+下限，因此不适合直接作为外部每 Pod 预算的输入。如果通道队列有界、提交会被
+阻塞，请把原始 gauge 与饱和或队列深度 trigger 配合使用：此时仅靠 accepted
+arrival rate 会低估 offered load。
 
 这个方案针对的是**短时 IO 密集任务**。这类任务等待期间几乎不消耗 CPU，所以
 即便队列在堆积，CPU 型 HPA 也不会扩容：在 kind 集群上实测，两个 Pod 把队列从

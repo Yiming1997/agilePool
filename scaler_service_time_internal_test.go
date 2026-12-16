@@ -1,6 +1,7 @@
 package agilepool
 
 import (
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -58,6 +59,34 @@ func TestServiceTimeIsZeroWithoutSamples(t *testing.T) {
 
 	if got := p.measureServiceTime(); got != 0 {
 		t.Fatalf("service time = %v, want 0 before any task has finished", got)
+	}
+}
+
+// TestMeasureServiceTimeAdaptsWindowToSlowTasks pins the freshness fix as a
+// safety net: if a 500ms task is still only sampled at the eighth-task stride,
+// it needs up to four seconds between samples, so the one-second default
+// statistics window must grow to cover it. Normal slow tasks now sample every
+// task, but the adaptive window still covers stride boundaries and transitions.
+func TestMeasureServiceTimeAdaptsWindowToSlowTasks(t *testing.T) {
+	p := NewPool(NewConfig(
+		WithWorkerNumCapacity(1),
+		WithStatsSamplePeriod(100*time.Millisecond),
+		WithScalerPeriod(time.Hour),
+	))
+	defer p.Close()
+
+	for i := range p.serviceDurations {
+		atomic.StoreInt64(&p.serviceDurations[i], int64(500*time.Millisecond))
+	}
+
+	// Default window is 1s; the adaptive window is 8*500ms = 4s.
+	atomic.StoreInt64(&p.serviceSampleAt, time.Now().Add(-3*time.Second).UnixNano())
+	if got := p.measureServiceTime(); got != 500*time.Millisecond {
+		t.Fatalf("service time after 3s = %v, want 500ms (the adaptive window is 4s)", got)
+	}
+	atomic.StoreInt64(&p.serviceSampleAt, time.Now().Add(-5*time.Second).UnixNano())
+	if got := p.measureServiceTime(); got != 0 {
+		t.Fatalf("service time after 5s = %v, want 0 (the adaptive window is 4s)", got)
 	}
 }
 

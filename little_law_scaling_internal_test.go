@@ -92,10 +92,10 @@ func TestLittleLawTargetColdStart(t *testing.T) {
 // TestLittleLawScalingIsTheDefault pins the default mode and the way back to the
 // backlog heuristics.
 //
-// Little's law became the default because it is both the only mode whose demand
-// means something to an external autoscaler and the fastest of the two on
+// Little's law became the default because it is the fastest of the two on
 // throughput-bound workloads (30k workers with 5 ms tasks: +5.7%, real pread IO:
-// +9.8%). Existing code that relied on the backlog heuristics keeps it with
+// +9.8%) and keeps the internal target consistent with the raw external demand.
+// Existing code that relied on the backlog heuristics keeps it with
 // WithBacklogScaling, and WithLittleLawScaling still resolves to the default.
 func TestLittleLawScalingIsTheDefault(t *testing.T) {
 	if got := NewConfig().scalingMode; got != ScalingLittleLaw {
@@ -165,9 +165,9 @@ func TestLittleLawScalingKeepsUpWithSteadyLoad(t *testing.T) {
 }
 
 // TestLittleLawBumpGrowsTowardCapacity pins the saturation bump: with work
-// waiting it grows the target below capacity and also above capacity, so an
-// external autoscaler sees demand > capacity while the local target stays
-// clamped.
+// waiting it grows the internal target below capacity and also above capacity,
+// so the legacy internal demand can exceed capacity while the local target
+// stays clamped.
 func TestLittleLawBumpGrowsTowardCapacity(t *testing.T) {
 	p := NewPool(NewConfig(
 		WithLittleLawScaling(),

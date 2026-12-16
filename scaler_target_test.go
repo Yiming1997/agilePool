@@ -10,8 +10,7 @@ import (
 // TestScalerTargetPublished checks that the scaler publishes its decision on
 // every tick, including ticks that decide that no new worker is needed.
 //
-// The published value is what an external autoscaler consumes instead of
-// re-deriving the pool's scaling formula from raw queue depth.
+// The published value is the pool's internal worker-sizing decision.
 func TestScalerTargetPublished(t *testing.T) {
 	p := NewPool(NewConfig(
 		WithSubmitDrivenGrowth(false),
@@ -96,7 +95,7 @@ func TestScalerTargetReflectsDemand(t *testing.T) {
 	measure := func(taskDelay time.Duration, tasks int) int64 {
 		p := NewPool(NewConfig(
 			WithSubmitDrivenGrowth(false),
-		WithWorkerNumCapacity(512),
+			WithWorkerNumCapacity(512),
 			WithTaskQueueSize(4096),
 		))
 		defer p.Close()
