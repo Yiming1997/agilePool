@@ -1581,3 +1581,12 @@ func (p *Pool) handlePanic(task Task, recovered any, stack []byte) {
 	}()
 	handler(task, recovered, stack)
 }
+
+// IsClosed reports whether the pool is closed.
+// a nil pool is also considered closed.
+func (p *Pool) IsClosed() bool {
+	if p == nil || atomic.LoadInt32(&p.closed) == 1 {
+		return true
+	}
+	return false
+} 
