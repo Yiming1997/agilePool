@@ -13,6 +13,7 @@ import (
 
 	agilepool "github.com/Yiming1997/agilePool/v2"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestAgilePoolSubmitNilTaskDoesNotBlockWait(t *testing.T) {
@@ -665,4 +666,20 @@ func TestTaskQueueSizeConfiguresHandoffCapacity(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestIsClosedBehaveRight verify api IsClosed runs right
+func TestIsClosedBehaveRight(t *testing.T) {
+	var p *agilepool.Pool = nil
+	assert.True(t,p.IsClosed())
+
+	p = agilepool.NewPool(agilepool.NewConfig(
+		agilepool.WithWorkerNumCapacity(10),
+		agilepool.WithTaskQueueSize(1000),
+	))
+	require.NotNil(t, p)
+	assert.False(t,p.IsClosed())
+
+	p.Close()
+	assert.True(t,p.IsClosed())
 }
