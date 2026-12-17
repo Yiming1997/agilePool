@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 )
 
@@ -57,7 +58,7 @@ func configure(opts []Option) (string, error) {
 	return prefix, nil
 }
 
-// WriteText writes thirteen metrics in a fixed order, including HELP and TYPE.
+// WriteText writes fourteen metrics in a fixed order, including HELP and TYPE.
 // Values are independent concurrent snapshots, not a transactional view.
 // Register the collector before submissions begin. Invalid name options or a
 // nil collector/pool/writer return an error before writing.
@@ -90,7 +91,7 @@ func writeText(w io.Writer, c *Collector, prefix string) error {
 	}{
 		{"workers_running", "gauge", "Workers counted as running, including warm workers parked on the wake channel; excludes workers in the idle container.", p.GetRunningWorkersNum()},
 		{"workers_target", "gauge", "Workers the adaptive scaler wants this pool to have, clamped to the backlog and the worker capacity.", target},
-		{"workers_demand", "gauge", "Workers the adaptive scaler wants, before the worker capacity clamp.", demand},
+		{"workers_demand", "gauge", "Workers the adaptive scaler wants, before the worker capacity clamp; includes the internal running, saturation and queue-pressure floors.", demand},
 		{"workers_saturated", "gauge", "1 when the scaler demand exceeds the worker capacity, 0 otherwise.", saturated},
 		{"workers_idle", "gauge", "Workers parked for reuse: idle container plus warm workers on the wake channel.", p.GetIdleWorkerCount()},
 		{"workers_created_total", "counter", "Total worker structs allocated.", p.GetWorkerCreateCount()},
@@ -108,6 +109,13 @@ func writeText(w io.Writer, c *Collector, prefix string) error {
 		if _, err := fmt.Fprintf(bw, "# HELP %s %s\n# TYPE %s %s\n%s %d\n", name, escapeHelp(m.help), name, m.kind, name, m.value); err != nil {
 			return err
 		}
+	}
+	name := prefix + "workers_demand_littlelaw"
+	help := "Unrounded per-pod Little's law demand: arrivalRate * serviceTime / targetUtilization, with no running, saturation, queue/backlog or capacity floor. Zero until a service-time measurement exists."
+	if _, err := fmt.Fprintf(bw, "# HELP %s %s\n# TYPE %s gauge\n%s %s\n",
+		name, escapeHelp(help), name, name,
+		strconv.FormatFloat(p.GetScalerLittleLawDemand(), 'g', -1, 64)); err != nil {
+		return err
 	}
 	return bw.Flush()
 }

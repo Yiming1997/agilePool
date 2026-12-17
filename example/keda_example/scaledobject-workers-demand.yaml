@@ -1,13 +1,14 @@
-# Recommended ScaledObject: scale on the pool's own concurrency demand.
+# Recommended ScaledObject: scale on the pool's raw Little's law demand.
 #
-# Requires agilePool v2 with the agilepool_workers_demand gauge (this branch
-# and later). Use scaledobject-workers-target.yaml with an older release.
+# Requires agilePool v2 with the agilepool_workers_demand_littlelaw gauge
+# (this change and later). Use scaledobject-workers-target.yaml with an older
+# release.
 #
 # How the replica count is derived:
 #
 #   KEDA reads /metrics from every ready endpoint of the Service and sums the
-#   agilepool_workers_demand values (aggregationType: sum). The HPA then
-#   computes
+#   agilepool_workers_demand_littlelaw values (aggregationType: sum). The HPA
+#   then computes
 #
 #       replicas = ceil(sum(demand) / targetValue)
 #
@@ -17,14 +18,13 @@
 #   targetValue is therefore the concurrency budget of one pod: the number of
 #   workers one pod should carry before another pod is added.
 #
-# The budget MUST stay below POOL_WORKERS. agilepool_workers_target and
-# agilepool_workers_demand are clamped to the worker capacity, so a pod that
-# is saturated can only report "I am at my ceiling". With targetValue equal
-# to the capacity the summed value can never exceed the number of pods
-# already running, and the deployment never scales out.
+# The new gauge is unclamped and unrounded, unlike workers_target and the
+# legacy workers_demand metric. A targetValue equal to POOL_WORKERS therefore
+# sizes each pod for the pool's 0.8 target utilization; a lower targetValue
+# deliberately leaves more headroom and buys more replicas.
 #
-# For the demo (POOL_WORKERS=8) a budget of 4 keeps one pod at half load and
-# leaves headroom for bursts.
+# For the demo (POOL_WORKERS=8) the example keeps a budget of 4 for extra
+# burst headroom.
 apiVersion: keda.sh/v1alpha1
 kind: ScaledObject
 metadata:
@@ -69,9 +69,10 @@ spec:
         # EndpointSlice lookup from it.
         url: http://keda-example.default.svc.cluster.local:8080/metrics
         format: prometheus
-        valueLocation: agilepool_workers_demand
+        valueLocation: agilepool_workers_demand_littlelaw
         # Read every ready endpoint of the Service and sum the values.
         aggregateFromKubeServiceEndpoints: "true"
         aggregationType: sum
-        # Concurrency budget of one pod. Must be lower than POOL_WORKERS.
+        # Concurrency budget of one pod. The example keeps headroom; see the
+        # comment above for the relationship to POOL_WORKERS.
         targetValue: "4"

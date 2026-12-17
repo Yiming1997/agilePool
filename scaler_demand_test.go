@@ -9,9 +9,8 @@ import (
 // TestScalerDemandPublished checks that the scaler publishes the demand on
 // every tick, including ticks that decide that no new worker is needed.
 //
-// The demand is the decision from before the worker capacity clamps it. An
-// external autoscaler consumes it instead of re-deriving the pool's scaling
-// formula from raw queue depth.
+// The demand is the internal decision from before the worker capacity clamp.
+// External autoscaling should consume GetScalerLittleLawDemand instead.
 func TestScalerDemandPublished(t *testing.T) {
 	p := NewPool(NewConfig(
 		WithWorkerNumCapacity(64),

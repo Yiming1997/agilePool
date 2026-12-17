@@ -9,10 +9,11 @@ metrics adapter are involved: the scaler resolves the Service through its
 EndpointSlice, fetches each pod endpoint directly and parses the Prometheus
 text format.
 
-The replica count follows the pool's own decision instead of a CPU proxy:
+The replica count follows the pool's raw Little's law demand instead of a CPU
+proxy:
 
 ```
-replicas = ceil( sum over pods of agilepool_workers_demand / budget )
+replicas = ceil( sum over pods of agilepool_workers_demand_littlelaw / budget )
 ```
 
 `budget` is the concurrency one pod should carry before another pod is
@@ -42,7 +43,7 @@ does. Injecting a 500 ms downstream call into the same workload:
 
 | | per-tick service time | per-task service time |
 | --- | --- | --- |
-| `workers_demand` during the storm | 0 | 237 → 442 |
+| legacy `workers_demand` during the storm | 0 | 237 → 442 |
 | replicas | 2 → 2, never scales | 2 → 4 → 6 |
 | peak queue | 3554 and still growing | 426, drained to 0 |
 | pod CPU | 80m → 60m, it *drops* | 66m → 137m |
@@ -67,8 +68,8 @@ signal works. For CPU-bound tasks a CPU-based HPA is the simpler choice.
 - Kubernetes 1.23 or newer
 - KEDA 2.19.0 or newer. `aggregationType` and
   `aggregateFromKubeServiceEndpoints` do not exist before 2.19.
-- `agilepool_workers_demand`, which requires an agilePool release from this
-  branch or later. With an older release, use
+- `agilepool_workers_demand_littlelaw`, which requires an agilePool release with
+  this metric. With an older release, use
   `scaledobject-workers-target.yaml` instead.
 
 ## Quick start
@@ -114,30 +115,33 @@ scale-down stabilisation window.
 
 | metric | unit | use it when |
 | --- | --- | --- |
-| `agilepool_workers_demand` | concurrency | recommended. Unclamped by the worker capacity, so a saturated pod still reports how far it wants to grow |
+| `agilepool_workers_demand_littlelaw` | concurrency (float) | recommended. Raw `arrivalRate × serviceTime / targetUtilization`, not rounded, and with no running, saturation, queue/backlog or capacity floors |
 | `agilepool_workers_target` | concurrency | works with any agilePool v2 release. Clamped to the capacity, so the scale-out step is quantised to `capacity / budget` |
+| `agilepool_workers_demand` | concurrency | legacy internal target. It includes the pool's own saturation, running-worker and queue-pressure floors, so use it for compatibility/debugging rather than a per-pod external budget |
 | `agilepool_tasks_queued` | tasks | coarse fallback. The unit is a task count, so the same budget means something different for 1 ms and for 100 ms tasks |
 
-**Enable `WithLittleLawScaling()` in the pod whenever one of these metrics drives
-the replica count.** The default scaler sizes the pool from the backlog, and the
-backlog is a function of how many pods are running: a single saturated pod
-reports a demand proportional to its own queue, so the autoscaler provisions far
-more pods than the arrival rate needs. Measured with a 100-worker pod and a
-100-worker budget, a 6000 tasks/s load of 50 ms tasks (Little's law: 3 pods) made
-one pod report 11.5 pods' worth of demand with 50 producer goroutines and 16 with
-500. With `WithLittleLawScaling()` the demand is `arrivalRate × serviceTime` plus
-a saturating bump, and the same cluster simulation climbs 1 → 3 pods.
+`workers_demand_littlelaw` is the external-scaling signal. It is computed
+directly from the measured arrival rate and service time and deliberately
+contains none of the internal worker-sizing floors. Its integer sibling
+`workers_target` stays clamped to `POOL_WORKERS`; the legacy `workers_demand`
+is published before the capacity clamp but still includes the running,
+saturation and queue-pressure floors and integer rounding. Those floors are
+useful for sizing workers inside one pool, but when summed across pods they can
+make KEDA divide the backlog by the per-pod budget. The raw gauge is published
+regardless of the pool's internal scaling mode; `WithLittleLawScaling()` is
+still the default for consistent internal worker sizing.
 
-The difference between the two concurrency metrics is only visible when a
-pod is saturated. `workers_target` is clamped to `POOL_WORKERS`, so a full
-pod reports the ceiling and the summed value can only grow in steps of
-`capacity / budget`. `workers_demand` is published before that clamp and
-keeps reporting the real requirement.
+Earlier versions of this example used `workers_demand`. Keep that metric for
+backward compatibility and dashboards, but point external autoscaling at
+`workers_demand_littlelaw`.
 
 ## Verified behaviour
 
-On a single-node kind cluster with KEDA 2.21, the `workers_demand` trigger
-behaves as the formula above predicts:
+The KEDA wiring below was verified on a single-node kind cluster with KEDA
+2.21. Those measurements used the legacy `workers_demand` gauge; the shipped
+ScaledObject now reads `workers_demand_littlelaw`, whose formula and unrounded
+value are covered by the repository's unit tests.
+The legacy observations were:
 
 - The HPA condition reads `ScalingActive: True — the HPA was able to
   successfully calculate a replica count from external metric
@@ -157,23 +161,20 @@ behaves as the formula above predicts:
 ## Choosing the budget
 
 The budget is `targetValue` in the ScaledObject. It is the number of
-concurrent workers one pod should carry before another pod is added.
+concurrent workers one pod should carry before another pod is added. With the
+raw `workers_demand_littlelaw` gauge it is a policy choice rather than a
+clamping workaround:
 
-**It must be lower than `POOL_WORKERS`.** Both concurrency metrics are
-clamped to the worker capacity. If the budget equals the capacity, a
-saturated pod reports exactly the budget, the summed value can never exceed
-`pods * budget`, and the deployment never scales out. This is not a
-theoretical concern: it is the behaviour of the `targetValue: "8"` variant
-against a pool with `POOL_WORKERS=8`.
+- `targetValue = POOL_WORKERS` sizes each pod for the pool's default 0.8 target
+  utilization, because the utilization headroom is already part of the raw
+  value.
+- A lower `targetValue` deliberately leaves more burst headroom and buys more
+  replicas.
+- The example keeps `targetValue: "4"` for an 8-worker pod to reserve that extra
+  headroom; the formula works with either value.
 
-A budget around half the capacity leaves headroom for bursts:
-
-| pool configuration | budget |
-| --- | --- |
-| `POOL_WORKERS=8`, general use | `4` |
-| `POOL_WORKERS=64`, general use | `32` |
-| CPU-bound tasks, worker saturates a core | `capacity * 0.8` |
-| IO-bound tasks, workers idle most of the time | `capacity * 0.3` to `capacity * 0.5` |
+The legacy `workers_target` metric is still clamped and does need the older
+budget-below-capacity rule.
 
 ## What the pods must do
 
