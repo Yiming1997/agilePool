@@ -239,7 +239,7 @@ The scaler is the core mechanism that keeps the worker count aligned with the su
 target = ceil(arrivalRate × serviceTime / targetUtilization)
 ```
 
-`arrivalRate` is the submit median of the last statistics window scaled to per second, and `serviceTime` is the median duration of recently finished tasks — measured per task into a lock-free ring (one task in eight) and ignored when the newest sample is older than one statistics window. `targetUtilization` (default 0.8) leaves 20% headroom, because at exactly λW any arrival or service-time variance turns into a standing queue.
+`arrivalRate` is the submit median of the last statistics window scaled to per second, and `serviceTime` is the median duration of recently finished tasks — measured for every task into a lock-free ring and ignored when the newest sample is older than one statistics window. `targetUtilization` (default 0.8) leaves 20% headroom, because at exactly λW any arrival or service-time variance turns into a standing queue.
 
 The raw Little's law value contains **no queue depth and no worker count** and is published for external autoscaling as `GetScalerLittleLawDemand()` and `agilepool_workers_demand_littlelaw`. It is unrounded and has no running-worker, saturation, queue/backlog or capacity floor. The internal worker target still applies those floors: `GetScalerTarget()` returns the clamped target and `GetScalerDemand()` the internal value before the capacity clamp (see [Autoscaling with KEDA](#autoscaling-with-keda)).
 
