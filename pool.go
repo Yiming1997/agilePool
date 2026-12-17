@@ -1229,11 +1229,17 @@ func (p *Pool) scaleIfNeeded() {
 	}
 
 	p.lock.Lock()
-	// Re-check under lock for thread safety
+	// Re-check under lock for thread safety. Another spawner (the submit
+	// cold-start path or the submit-driven burst) may have added workers since
+	// the target was computed; clamp the spawn to the workers still missing so
+	// the scaler cannot overshoot the target it just decided.
 	currentRunning := atomic.LoadInt64(&p.runningWorkersNum)
-	actualSpawn := p.capacity - currentRunning
-	if toSpawn < actualSpawn {
+	actualSpawn := target + exitPerTick - currentRunning
+	if actualSpawn > toSpawn {
 		actualSpawn = toSpawn
+	}
+	if maxSpawn := p.capacity - currentRunning; actualSpawn > maxSpawn {
+		actualSpawn = maxSpawn
 	}
 	if actualSpawn <= 0 {
 		p.lock.Unlock()
