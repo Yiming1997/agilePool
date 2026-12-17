@@ -12,9 +12,12 @@ grows and shrinks itself from measured rates. Key traits, as implemented today:
 
 - **Adaptive scaling** — every `scalerPeriod` (10ms) the scaler computes a target worker count,
   compensates for worker exits, and clamps it to `pendingTasks` and `capacity`. The clamped result
-  is published as `GetScalerTarget()`, so an external autoscaler can consume the pool's own
-  decision instead of re-deriving the formula; the value from before the capacity clamp is
-  published separately as `GetScalerDemand()`. **Little's law is the default formula**
+  is published as `GetScalerTarget()`, and the value from before the capacity clamp as
+  `GetScalerDemand()`; both are internal worker-sizing decisions that still include the
+  running/saturation/queue floors. `GetScalerLittleLawDemand()` and the
+  `agilepool_workers_demand_littlelaw` gauge publish the raw, unrounded per-pod
+  `arrivalRate * serviceTime / targetUtilization` value for external autoscalers.
+  **Little's law is the default formula**
   (`ceil(arrivalRate × serviceTime / targetUtilization)`, raised by a saturation bump while tasks
   wait); `WithBacklogScaling()` selects the older
   `max(submitMed × runningAvg / consumeMed, ceil(queuedTasks × serviceTime / drainHorizon))`.
@@ -203,6 +206,7 @@ pool.Wait()          // waits for accepted work
 pool.GetRunningWorkersNum() int64   // workers counted as running (includes warm standby workers)
 pool.GetScalerTarget()       int64   // workers the adaptive scaler wants this pool to have
 pool.GetScalerDemand()       int64   // the same decision before the worker capacity clamp
+pool.GetScalerLittleLawDemand() float64 // raw unrounded per-pod Little's law value for external autoscaling
 pool.GetWorkerCreateCount() int64   // lifetime allocations from sync.Pool.New (cumulative)
 pool.GetIdleWorkerCount()   int64   // idle container + warm workers parked on the wake channel
 pool.GetTaskQueueLen()      int     // tasks in handoff shards only — excludes the chunked buffer
@@ -222,19 +226,17 @@ spawn nothing). It is the clamped target, so it never exceeds the outstanding ba
 `GetCapacity()`. A target sitting at the capacity ceiling while the queue is non-empty means the
 pool wants more workers than it is allowed to run.
 
-`GetScalerDemand()` is the same decision before the capacity clamp. It is still bounded by the
-outstanding backlog, because a worker runs one task at a time. Use it when the ceiling hides how
-far the pool wants to grow: a saturated pool reports the same target whether it needs one more
-worker or fifty. An external autoscaler that sums the demand of all pods and divides it by a
-per-pod concurrency budget obtains the desired pod count. The budget must stay below
-`GetCapacity()`, otherwise the summed value can never exceed the number of running pods and the
-workload never scales out.
+`GetScalerDemand()` is the internal target before the capacity clamp. It is still bounded by the
+outstanding backlog and includes the running, saturation and queue-pressure floors and integer
+rounding. Use it for compatibility and diagnosing the pool's own worker-sizing decision, not as a
+per-pod external autoscaling signal.
 
-**The demand comes from Little's law by default.** `GetScalerDemand()` reports
-`arrivalRate × serviceTime / targetUtilization`, which contains no queue depth and no worker count,
-so a backlog that exists only because the pool is undersized cannot inflate it: an autoscaler
-dividing it by a per-pod budget gets the replica count the arrival rate needs (measured: 1 → 3 pods,
-where the backlog heuristics measured before reported 11.5–16 for a load Little's law sizes at 3).
+`GetScalerLittleLawDemand()` is the external signal: the unrounded per-pod
+`arrivalRate * serviceTime / targetUtilization`, with no running-worker, saturation, queue/backlog
+or capacity floor. The metrics package exports it as
+`agilepool_workers_demand_littlelaw`. Sum it over ready pods and divide by the per-pod concurrency
+budget. A budget equal to `GetCapacity()` aligns a pod with the 0.8 target utilization; a smaller
+budget deliberately leaves more headroom.
 
 The backlog heuristics are still available with `WithBacklogScaling()` for a pool that must drain a
 queue as fast as possible rather than run at a steady duty cycle. Their target grows with the queue
@@ -348,7 +350,7 @@ setting that appears not to work should be checked against the accepted range.
 | `WithStatsWindowSize(n int)` | `10` | Number of samples retained per rate window (median horizon); also the size of the service-time ring. `<= 0` ignored. |
 | `WithScalerPeriod(d time.Duration)` | `10ms` | Scaler decision tick. `<= 0` ignored. |
 | `WithLittleLawScaling()` / `WithBacklogScaling()` | Little's law | Selects the scaling formula. `WithLittleLawScaling()` is the default and changes nothing on a default config. |
-| `WithTargetUtilization(f float64)` | `0.8` | Duty cycle Little's law targets, `(0, 1]`; outside that range ignored. Little's law mode only. |
+| `WithTargetUtilization(f float64)` | `0.8` | Duty cycle Little's law targets, `(0, 1]`; outside that range ignored. Applies to Little's law mode and the external raw gauge, regardless of internal scaling mode. |
 | `WithBacklogDecayFactor(f float64)` | `0.3` | Backlog weight in the scaling target, `[0, 1]`; outside that range ignored. Higher = more aggressive. Backlog mode only. |
 | `WithZeroConsumeScaleInterval(d time.Duration)` | `100ms` | Minimum gap between two growth steps of the zero-consume fallback. `<= 0` ignored. |
 | `WithMaxZeroConsumeScaleStep(n int64)` | `64` | Workers a single zero-consume growth step may add. `<= 0` ignored. |

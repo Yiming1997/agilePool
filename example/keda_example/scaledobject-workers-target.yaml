@@ -1,14 +1,14 @@
 # ScaledObject variant that works with any agilePool v2 release.
 #
 # It uses agilepool_workers_target, the decision the scaler already publishes.
-# The difference to the workers_demand variant is what happens when a pod is
-# saturated: workers_target is clamped to the worker capacity, so a full pod
-# reports its ceiling and no longer says how many workers it would actually
-# need. The scale-out step is therefore quantised to capacity/budget, and the
-# deployment grows in more, smaller steps.
+# The difference to the workers_demand_littlelaw variant is what happens when a
+# pod is saturated: workers_target is clamped to the worker capacity, so a
+# full pod reports its ceiling and no longer says how many workers it would
+# actually need. The scale-out step is therefore quantised to
+# capacity/budget, and the deployment grows in more, smaller steps.
 #
 # Use this file when you cannot upgrade agilePool yet. Switch to
-# scaledobject-workers-demand.yaml for the finer steps.
+# scaledobject-workers-demand.yaml for the unrounded, unclamped signal.
 apiVersion: keda.sh/v1alpha1
 kind: ScaledObject
 metadata:
