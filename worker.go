@@ -12,9 +12,6 @@ type worker struct {
 	// cursor is the shard index this worker starts scanning from. A per-worker
 	// start point spreads channel-lock pressure across the handoff shards.
 	cursor uint64
-	// samples counts completed tasks; service time is recorded on a small
-	// sample of them instead of every task.
-	samples uint64
 }
 
 // DatedTime returns the last-active timestamp of the worker.
@@ -182,17 +179,13 @@ func (w *worker) runTask(task Task) {
 		h.DispatchTaskStarted(hookCtx)
 	})
 
-	// Measure the task itself, not the tick it happens to land in. The scaler
+	// Measure every task, not the tick it happens to land in. The scaler
 	// multiplies this by the arrival rate (Little's law) or by the queue depth
 	// (backlog mode), and an estimate derived from the tick aggregates reports
-	// the tick period whenever the pool has spare workers. Sampling one in eight
-	// tasks removes seven time.Now calls per task while keeping the service-time
-	// ring fresh.
-	if w.samples&7 == 0 {
-		start := time.Now()
-		defer func() { w.pool.recordServiceTime(time.Since(start)) }()
-	}
-	w.samples++
+	// the tick period whenever the pool has spare workers. Measuring every task
+	// keeps the service-time ring fresh at the cost of two clock reads per task.
+	start := time.Now()
+	defer func() { w.pool.recordServiceTime(time.Since(start)) }()
 
 	task.process()
 }

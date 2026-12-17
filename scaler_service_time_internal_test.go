@@ -1,6 +1,7 @@
 package agilepool
 
 import (
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -58,6 +59,30 @@ func TestServiceTimeIsZeroWithoutSamples(t *testing.T) {
 
 	if got := p.measureServiceTime(); got != 0 {
 		t.Fatalf("service time = %v, want 0 before any task has finished", got)
+	}
+}
+
+// TestServiceTimeRecordsEveryTask verifies that the worker records a duration
+// for every completed task, not just a sampled subset.
+func TestServiceTimeRecordsEveryTask(t *testing.T) {
+	p := NewPool(NewConfig(
+		WithScalerPeriod(time.Hour),
+		WithStatsSamplePeriod(time.Hour),
+		WithWorkerNumCapacity(1),
+	))
+	defer p.Close()
+
+	const tasks = 8
+	for i := 0; i < tasks; i++ {
+		p.Submit(TaskFunc(func() error {
+			time.Sleep(100 * time.Microsecond)
+			return nil
+		}))
+	}
+	p.Wait()
+
+	if got := atomic.LoadUint64(&p.serviceIdx); got != tasks {
+		t.Fatalf("service-time samples = %d, want %d (one per task)", got, tasks)
 	}
 }
 
