@@ -1391,6 +1391,57 @@ func (p *Pool) Close() {
 	})
 }
 
+// Drain closes the pool and blocks until every accepted task has completed.
+// It is shorthand for Close followed by Wait: new submissions are rejected,
+// queued and in-flight tasks keep running, and Drain returns once the pending
+// count reaches zero.
+//
+// Drain is idempotent and safe to call from any goroutine, including
+// concurrently with other Drain, Close or Wait calls. Like Wait, it must not
+// be called from inside a task: the caller's own task is part of the pending
+// count, so it can never reach zero. Use DrainContext when the caller needs to
+// bound the wait, for example during Kubernetes termination.
+func (p *Pool) Drain() {
+	p.Close()
+	p.Wait()
+}
+
+// DrainContext closes the pool and waits until every accepted task has
+// completed or ctx is done, whichever happens first. It returns nil once the
+// pool has drained, or ctx.Err() if the wait was cut short.
+//
+// The pool is closed even when ctx is already done or expires while waiting:
+// ctx only bounds how long the caller waits. Tasks still running when it
+// expires are not cancelled or killed; Go cannot stop a goroutine, so such a
+// task must observe its own context to stop early. A nil ctx is treated as
+// context.Background.
+//
+// Like Wait, DrainContext must not be called from inside a task unless ctx
+// bounds the wait.
+func (p *Pool) DrainContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	p.Close()
+	ch := p.waitChan()
+	if ch == nil {
+		return nil
+	}
+	select {
+	case <-ch:
+		return nil
+	case <-ctx.Done():
+		// The drain may have completed concurrently with ctx; prefer the
+		// successful outcome when the completion signal is already closed.
+		select {
+		case <-ch:
+			return nil
+		default:
+			return ctx.Err()
+		}
+	}
+}
+
 // Wait blocks until every accepted task has completed. It does not stop the
 // pool; call Close afterwards to release the background goroutines.
 //
@@ -1398,20 +1449,26 @@ func (p *Pool) Close() {
 // rejected because the pool is already closed; such a rejected submission is
 // still accounted for and cannot panic the waiter.
 func (p *Pool) Wait() {
+	if ch := p.waitChan(); ch != nil {
+		<-ch
+	}
+}
+
+// waitChan returns the channel that is closed when pendingTasks reaches zero,
+// or nil when the pool is already drained. It decides from the counter, not
+// from whether a channel exists: a submitter that has already incremented
+// pendingTasks is pending, regardless of whether anyone has published a
+// channel for it yet.
+func (p *Pool) waitChan() <-chan struct{} {
 	p.drainMu.Lock()
-	// Decide from the counter, not from whether a channel exists: a submitter
-	// that has already incremented pendingTasks is pending, regardless of
-	// whether anyone has published a channel for it yet.
+	defer p.drainMu.Unlock()
 	if atomic.LoadInt64(&p.pendingTasks) == 0 {
-		p.drainMu.Unlock()
-		return
+		return nil
 	}
 	if p.drainCh == nil {
 		p.drainCh = make(chan struct{})
 	}
-	ch := p.drainCh
-	p.drainMu.Unlock()
-	<-ch
+	return p.drainCh
 }
 
 // addPending registers a task in the pending count before it can be rejected

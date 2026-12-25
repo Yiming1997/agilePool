@@ -174,6 +174,8 @@ Consequences worth remembering:
 ```go
 pool.Close()   // idempotent (CAS); stops admission, closes the overflow buffer, wakes waiters
 pool.Wait()    // blocks until pendingTasks == 0
+pool.Drain()   // Close + Wait in one call: rejects new work and blocks until drained
+err := pool.DrainContext(ctx) // Close + bounded wait; returns ctx.Err() if ctx ends first
 ```
 
 What `Close` actually does: CAS `closed` 0→1, clears the package-level default pool, marks the
@@ -199,6 +201,12 @@ pool.Wait()          // waits for accepted work
 
 `Close` may be called from inside a task. `Wait` must not be: the caller's own task is part of
 `pendingTasks`, so the count can never reach zero and the call deadlocks.
+
+`Drain` is shorthand for `Close` followed by `Wait` and has the same deadlock restriction as
+`Wait` inside a task. `DrainContext(ctx)` does the same but stops waiting when `ctx` is done,
+returning `ctx.Err()`; it closes the pool even if `ctx` is already canceled, and running tasks
+are not cancelled or killed (they must observe their own context). A nil ctx means
+`context.Background()`.
 
 ### Query Methods
 

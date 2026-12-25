@@ -325,6 +325,18 @@ pool.Close()
 pool.Wait()
 ```
 
+**Drain** — closes the pool and blocks until every accepted task has completed, combining `Close` and `Wait` in one call. `DrainContext` bounds the wait (for example during Kubernetes termination); it still closes the pool when the context expires and returns `ctx.Err()`, and tasks that are still running must observe their own context to stop early:
+
+```go
+pool.Drain()
+
+ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+defer cancel()
+if err := pool.DrainContext(ctx); err != nil {
+	// ctx expired while accepted tasks were still running; the pool is already closed.
+}
+```
+
 ## Custom Logger
 
 Replace the default `log.Default()` logger with any implementation of `Printf`/`Println`:
