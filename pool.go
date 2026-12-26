@@ -1414,6 +1414,51 @@ func (p *Pool) Wait() {
 	<-ch
 }
 
+// WaitContext blocks until every accepted task has completed or ctx is done,
+// whichever happens first. It returns nil once the pending count reaches zero,
+// or ctx.Err() if the wait was cut short.
+//
+// Unlike DrainContext, WaitContext never closes the pool: new submissions keep
+// being accepted while waiting, and the pool stays usable after a timeout. This
+// makes it suitable for bounded quiescence checks or readiness gating rather
+// than process shutdown. A nil ctx is treated as context.Background.
+//
+// WaitContext may be called concurrently with Submit and with other Wait or
+// WaitContext calls. Like Wait, it must not be called from inside a task unless
+// ctx bounds the wait: the caller's own task is part of pendingTasks.
+func (p *Pool) WaitContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	p.drainMu.Lock()
+	// Decide from the counter, not from whether a channel exists: a submitter
+	// that has already incremented pendingTasks is pending, regardless of
+	// whether anyone has published a channel for it yet.
+	if atomic.LoadInt64(&p.pendingTasks) == 0 {
+		p.drainMu.Unlock()
+		return nil
+	}
+	if p.drainCh == nil {
+		p.drainCh = make(chan struct{})
+	}
+	ch := p.drainCh
+	p.drainMu.Unlock()
+
+	select {
+	case <-ch:
+		return nil
+	case <-ctx.Done():
+		// Completion may have raced with ctx; prefer the successful outcome
+		// when the drain signal is already closed.
+		select {
+		case <-ch:
+			return nil
+		default:
+			return ctx.Err()
+		}
+	}
+}
+
 // addPending registers a task in the pending count before it can be rejected
 // or executed. The drain channel is created lazily by Wait, so submission is
 // a single atomic with no lock or allocation.

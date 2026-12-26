@@ -311,6 +311,16 @@ backlogTarget = (submitMed + waiting × dynamicDecay) × runningAvg / consumeMed
 pool.Wait()
 ```
 
+**WaitContext** — 与 `Wait` 类似，但受 context 限制：所有已接受任务完成时返回 `nil`，context 先结束则返回 `ctx.Err()`。与关闭池子的 API 不同，`WaitContext` **不会调用 `Close`**：等待期间仍可提交新任务，超时后池子依然可用。`nil` ctx 等同于 `context.Background()`：
+
+```go
+ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+defer cancel()
+if err := pool.WaitContext(ctx); err != nil {
+	// 上下文超时时仍有已接受任务在运行；池子仍处于打开状态。
+}
+```
+
 **Close** — 停止接收新任务，之后的提交会被拒绝。已提交的任务继续执行完毕；采样器和 scaler 会继续运行直到池子排空，保证已接受的任务还能拿到 worker，空闲清理器则立即退出。幂等操作，可从任意 goroutine 安全调用（包括任务内部）；但不要在任务内部调用 `Wait`——调用方自己的任务也在未完成计数里，计数永远到不了零。
 
 ```go
