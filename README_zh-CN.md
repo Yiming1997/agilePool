@@ -324,6 +324,18 @@ pool.Close()
 pool.Wait()
 ```
 
+**Drain** — 关闭池子并阻塞等待所有已接受任务执行完成，相当于把 `Close` 和 `Wait` 合成一次调用。`DrainContext` 用于限制等待时间（例如 Kubernetes 缩容/终止时）：上下文超时后池子仍然保持关闭并返回 `ctx.Err()`，仍在执行的任务需自行监听各自的 context 才能提前退出：
+
+```go
+pool.Drain()
+
+ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+defer cancel()
+if err := pool.DrainContext(ctx); err != nil {
+	// 上下文超时时仍有已接受任务在运行；池子已关闭，不会再接收新任务。
+}
+```
+
 ## 自定义 Logger
 
 替换默认的 `log.Default()` 为任何实现了 `Printf`/`Println` 的日志实例：
