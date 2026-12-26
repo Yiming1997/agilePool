@@ -174,6 +174,7 @@ Consequences worth remembering:
 ```go
 pool.Close()   // idempotent (CAS); stops admission, closes the overflow buffer, wakes waiters
 pool.Wait()    // blocks until pendingTasks == 0
+err := pool.WaitContext(ctx) // bounded wait; returns ctx.Err() if ctx ends first, without closing the pool
 ```
 
 What `Close` actually does: CAS `closed` 0→1, clears the package-level default pool, marks the
@@ -199,6 +200,12 @@ pool.Wait()          // waits for accepted work
 
 `Close` may be called from inside a task. `Wait` must not be: the caller's own task is part of
 `pendingTasks`, so the count can never reach zero and the call deadlocks.
+
+`WaitContext(ctx)` has the same deadlock restriction as `Wait` unless ctx bounds the wait, but
+never closes the pool: admission stays open while waiting and after a timeout, so it is meant for
+bounded quiescence checks or readiness gating rather than shutdown. It returns `nil` on drain and
+`ctx.Err()` if ctx ends first; a nil ctx means `context.Background()`. Tasks still running after
+a timeout keep running (they are not cancelled or killed).
 
 ### Query Methods
 
