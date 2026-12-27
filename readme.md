@@ -312,6 +312,16 @@ This means:
 pool.Wait()
 ```
 
+**WaitContext** — like `Wait`, but bounded by a context. It returns `nil` once all accepted tasks have completed, or `ctx.Err()` when the context ends first. Unlike shutdown APIs that call `Close`, `WaitContext` never closes the pool: new submissions are still accepted while waiting, and the pool remains usable after a timeout. A `nil` ctx is treated as `context.Background()`:
+
+```go
+ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+defer cancel()
+if err := pool.WaitContext(ctx); err != nil {
+	// ctx expired while accepted tasks were still running; the pool is still open.
+}
+```
+
 **Close** — stops accepting new tasks; later submissions are rejected. Already submitted tasks continue to run, and the sampler and scaler keep ticking until the pool has drained, so accepted work still gets workers. The idle cleaner exits immediately. Idempotent and safe from any goroutine, including from inside a task — but do not call `Wait` from inside a task: the caller's own task is part of the pending count, so it can never reach zero.
 
 ```go
