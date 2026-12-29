@@ -1,0 +1,75 @@
+# Alternative ScaledObject: scale on the pool's occupancy-based instant demand.
+#
+# Use this one when the pod serves few requests per second. The Little's law
+# gauge (scaledobject-workers-demand.yaml) derives its arrival rate from task
+# counts sampled once per statsSamplePeriod (100ms by default) and reduced to
+# the median of the last statsWindowSize windows. With that default the rate
+# is quantized to ten requests per second: a pod serving twelve requests per
+# second reports ten, and a pod serving four reports zero, so it never scales
+# out at all.
+#
+# The instant demand does not estimate an arrival rate. It reads the live
+# number of running tasks and the live queue depth:
+#
+#   demand = runningTasks / targetUtilization + queuedTasks * serviceTime / demandHorizon
+#
+# so its resolution is one concurrent task and a burst shows up as soon as the
+# submissions are queued.
+#
+# How the replica count is derived:
+#
+#   KEDA reads /metrics from every ready endpoint of the Service and sums the
+#   agilepool_workers_demand_instant values (aggregationType: sum). The HPA
+#   then computes
+#
+#       replicas = ceil(sum(demand) / targetValue)
+#
+#   because metricType AverageValue selects the per-pod external metric
+#   formula, which does not multiply by the replica count.
+#
+#   targetValue is therefore the concurrency budget of one pod. It now means
+#   "how many workers one pod should carry before another pod is added", which
+#   is the same meaning it has for the Little's law gauge.
+#
+# The value is instantaneous, so keep the scale-down stabilisation window and
+# the scale-up policies below: they are what keeps a burst from turning into a
+# flapping loop.
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: keda-example
+  namespace: default
+spec:
+  scaleTargetRef:
+    name: keda-example
+  minReplicaCount: 1
+  maxReplicaCount: 10
+  pollingInterval: 5
+  cooldownPeriod: 30
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleUp:
+          stabilizationWindowSeconds: 0
+          policies:
+            - type: Percent
+              value: 100
+              periodSeconds: 60
+        scaleDown:
+          stabilizationWindowSeconds: 300
+          policies:
+            - type: Pods
+              value: 1
+              periodSeconds: 60
+  triggers:
+    - type: metrics-api
+      metricType: AverageValue
+      metadata:
+        url: http://keda-example.default.svc.cluster.local:8080/metrics
+        format: prometheus
+        valueLocation: agilepool_workers_demand_instant
+        aggregateFromKubeServiceEndpoints: "true"
+        aggregationType: sum
+        # Concurrency budget of one pod. The example keeps headroom, exactly
+        # like the Little's law variant.
+        targetValue: "4"

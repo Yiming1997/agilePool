@@ -38,7 +38,7 @@
 - **优雅关闭** — `Wait` 等待所有运行中任务完成；`Close` 停止接收新任务。
 - **自定义 Logger** — 可接入任何实现了 `Printf`/`Println` 的日志库（如 `zap.SugaredLogger`）。
 - **生命周期钩子** — `hook.NewHooks()` 分发 Submitted / Enqueued / Started / Completed / PoolClosed 回调，并支持可选的 Rejected 扩展；回调 panic 会被隔离并记录日志。
-- **Prometheus 指标** — 可选的 `metrics` 包以文本格式 0.0.4 暴露十四个池指标，包含 scaler 内部 target 与供外部扩缩容使用的原始 Little 定律 demand。
+- **Prometheus 指标** — 可选的 `metrics` 包以文本格式 0.0.4 暴露十七个池指标，包含 scaler 内部 target、供外部扩缩容使用的原始 Little 定律 demand，以及基于实时占用率的 instant demand。
 
 ## 安装
 
@@ -375,7 +375,7 @@ pool.SetHook(h)
 
 ## Prometheus 指标
 
-可选的 `metrics` 包使用 Prometheus 文本格式 0.0.4 暴露十四个指标，
+可选的 `metrics` 包使用 Prometheus 文本格式 0.0.4 暴露十七个指标，
 不新增第三方依赖。任务计数保存在按需启用的 `Collector` 中，
 请在首次提交任务前，将其回调与用户回调注册到同一个 dispatcher：
 
@@ -407,6 +407,8 @@ mux.Handle("/metrics", metrics.Handler(collector))
 | `agilepool_workers_target` | gauge | 自适应 scaler 认为这个池应该拥有的 worker 数，已按积压任务数和 worker 上限截断。 |
 | `agilepool_workers_demand` | gauge | 容量截断之前的内部 worker 目标；包含 running、饱和和队列压力下限。 |
 | `agilepool_workers_demand_littlelaw` | gauge | 未取整的单 Pod `到达率 × 服务时长 / 目标利用率`；不含 running、饱和、队列/积压和容量下限。尚未测到服务时长时为 0。 |
+| `agilepool_workers_demand_instant` | gauge | 基于实时占用率的单 Pod 需求：`执行中任务数 / 目标利用率 + 排队任务数 × 服务时长 / 需求时间窗`。由实时计数器算出，分辨率是一个并发任务，不受采样窗口对到达率的量化影响。 |
+| `agilepool_service_time_seconds` | gauge | 最近完成任务的服务时长中位数，单位秒。尚未完成任务时为 0。 |
 | `agilepool_workers_saturated` | gauge | scaler 的需求超过 worker 上限时为 1，否则为 0。 |
 | `agilepool_workers_idle` | gauge | 等待复用的 worker：空闲容器 + 唤醒 channel 上的热备 worker。热备 worker 同时计入本指标和 `workers_running`。 |
 | `agilepool_workers_created_total` | counter | 累计分配的 worker 对象数，不是 goroutine 启动次数。 |
@@ -414,6 +416,7 @@ mux.Handle("/metrics", metrics.Handler(collector))
 | `agilepool_tasks_completed_total` | counter | 观察到的已结束 worker 处理的任务数，包含恢复的 panic 和取消后跳过的任务，不代表业务成功。 |
 | `agilepool_tasks_rejected_total` | counter | 观察到的在接受前因池关闭、NONBLOCK 队列满或取消而拒绝的非 nil 任务，包含提交前已取消的 `SubmitCtx`。 |
 | `agilepool_tasks_queued` | gauge | channel 分片与溢出缓冲区的任务数，不含阻塞提交者和 worker 已批量取出的任务。 |
+| `agilepool_tasks_executing` | gauge | 正在 worker 中执行的任务数；不含取任务阶段和停在唤醒 channel 上的热备 worker。 |
 | `agilepool_task_queue_capacity` | gauge | 配置的 channel 总容量，不含溢出缓冲区和分片向上取整增加的槽位。 |
 | `agilepool_worker_capacity` | gauge | 配置的运行 worker 数量上限。 |
 | `agilepool_tasks_pending` | gauge | 尚未结束的任务数，包含排队、执行、预取和等待入队的任务。 |
@@ -457,6 +460,29 @@ queued 是并发环境下的队列占用快照，不能当作全部“尚未开�
 上游原版、关闭采集和开启采集的对比见[三组吞吐量报告](docs/benchmarks/prometheus-metrics-optin/README.md)。
 
 ## 用 KEDA 做自动扩缩容
+
+### 两种对外 demand 信号
+
+池对外发布两个 demand gauge，回答的是不同的问题。
+
+| 指标 | 公式 | 什么时候用 |
+| --- | --- | --- |
+| `agilepool_workers_demand_littlelaw` | `到达率 × 服务时长 / 目标利用率` | 单 Pod 到达率足够高（大约每秒十个请求以上），到达率能被准确测到时。 |
+| `agilepool_workers_demand_instant` | `执行中任务数 / 目标利用率 + 排队任务数 × 服务时长 / 需求时间窗` | 单 Pod 每秒请求数不高，或者不希望到达率被量化时。 |
+
+Little 定律 gauge 的到达率来自「每 `statsSamplePeriod`（默认 100ms）采样一次
+的任务计数，再取最近 `statsWindowSize` 个窗口的中位数」。用默认配置时，到达率
+被量化到每秒十个请求：单 Pod 实际每秒 12 个请求会报成 10，每秒 4 个直接报 0
+——完全没有需求，外部扩缩容永远不会把它扩出去。instant gauge 不估计到达率，
+它直接读「正在执行的任务数」和「排队任务数」，分辨率是一个并发任务，突发流量
+在提交进队列的瞬间就能反映出来。
+
+池被压满时更要看 instant gauge：Little 定律 gauge 只看得到池**接受**到的到达率，
+而 instant gauge 的排队项会随积压一起涨。代价是它是瞬时值，外部扩缩容仍需配
+好稳定窗口。
+
+`WithDemandHorizon(d)` 设置 instant demand 清理排队任务的目标时间，默认 1 秒。
+它是策略参数而不是采样窗口，也不影响池自己的 worker 目标。
 
 池通过 `GetScalerLittleLawDemand()` 和 `/metrics` 发布原始 Little 定律
 demand。KEDA 内置的 `metrics-api` scaler 可以直接从各个 Pod 的端点读它——

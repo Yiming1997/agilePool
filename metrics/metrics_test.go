@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
@@ -39,10 +40,10 @@ func TestWriteText(t *testing.T) {
 	if err := WriteText(&out, c); err != nil {
 		t.Fatal(err)
 	}
-	names := []string{"workers_running", "workers_target", "workers_demand", "workers_saturated", "workers_idle", "workers_created_total", "tasks_submitted_total", "tasks_completed_total", "tasks_rejected_total", "tasks_queued", "task_queue_capacity", "worker_capacity", "tasks_pending"}
+	names := []string{"workers_running", "workers_target", "workers_demand", "workers_saturated", "workers_idle", "workers_created_total", "tasks_submitted_total", "tasks_completed_total", "tasks_rejected_total", "tasks_queued", "tasks_executing", "task_queue_capacity", "worker_capacity", "tasks_pending"}
 	lines := strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n")
-	if len(lines) != 42 || !strings.HasSuffix(out.String(), "\n") {
-		t.Fatalf("expected 42 newline-terminated lines, got %q", out.String())
+	if len(lines) != 51 || !strings.HasSuffix(out.String(), "\n") {
+		t.Fatalf("expected 51 newline-terminated lines, got %q", out.String())
 	}
 	for i, suffix := range names {
 		name := "agilepool_" + suffix
@@ -61,17 +62,20 @@ func TestWriteText(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	littleLawName := "agilepool_workers_demand_littlelaw"
-	if !strings.HasPrefix(lines[39], "# HELP "+littleLawName+" ") ||
-		lines[40] != "# TYPE "+littleLawName+" gauge" {
-		t.Fatalf("incorrect metadata for %s", littleLawName)
-	}
-	littleLawFields := strings.Fields(lines[41])
-	if len(littleLawFields) != 2 || littleLawFields[0] != littleLawName {
-		t.Fatalf("incorrect sample: %q", lines[41])
-	}
-	if _, err := strconv.ParseFloat(littleLawFields[1], 64); err != nil {
-		t.Fatal(err)
+	for i, suffix := range []string{"workers_demand_littlelaw", "workers_demand_instant", "service_time_seconds"} {
+		name := "agilepool_" + suffix
+		offset := 42 + 3*i
+		if !strings.HasPrefix(lines[offset], "# HELP "+name+" ") ||
+			lines[offset+1] != "# TYPE "+name+" gauge" {
+			t.Fatalf("incorrect metadata for %s", name)
+		}
+		fields := strings.Fields(lines[offset+2])
+		if len(fields) != 2 || fields[0] != name {
+			t.Fatalf("incorrect sample: %q", lines[offset+2])
+		}
+		if _, err := strconv.ParseFloat(fields[1], 64); err != nil {
+			t.Fatal(err)
+		}
 	}
 	// The default worker ceiling is MaxInt64; integer formatting must retain it.
 	if !strings.Contains(out.String(), "agilepool_worker_capacity 9223372036854775807\n") {
@@ -601,4 +605,68 @@ func TestWorkersDemandMatchesPool(t *testing.T) {
 	if exported <= 0 || direct <= 0 {
 		t.Fatalf("expected a positive demand, got exported=%d direct=%d", exported, direct)
 	}
+}
+
+// TestInstantDemandGaugeMatchesPool checks that the exported
+// workers_demand_instant gauge reports the pool's own occupancy-based value,
+// and that the executing-task counter follows the running tasks.
+func TestInstantDemandGaugeMatchesPool(t *testing.T) {
+	p := agilepool.NewPool(agilepool.NewConfig(
+		agilepool.WithWorkerNumCapacity(4),
+		agilepool.WithTargetUtilization(0.8),
+	))
+	defer p.Close()
+	c := newTestCollector(t, p)
+
+	release := make(chan struct{})
+	started := make(chan struct{})
+	for i := 0; i < 2; i++ {
+		p.Submit(agilepool.NewTask(func() error {
+			started <- struct{}{}
+			<-release
+			return nil
+		}))
+	}
+	<-started
+	<-started
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if p.GetScalerInstantDemand() > 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	var out bytes.Buffer
+	if err := WriteText(&out, c); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, line := range strings.Split(out.String(), "\n") {
+		if strings.HasPrefix(line, "agilepool_workers_demand_instant ") {
+			fields := strings.Fields(line)
+			if len(fields) != 2 {
+				t.Fatalf("malformed sample %q", line)
+			}
+			value, err := strconv.ParseFloat(fields[1], 64)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if math.Abs(value-p.GetScalerInstantDemand()) > 0.5 {
+				t.Fatalf("exported instant demand %v does not match GetScalerInstantDemand() %v",
+					value, p.GetScalerInstantDemand())
+			}
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("workers_demand_instant not found in %q", out.String())
+	}
+	if got := readGauge(t, c, "tasks_executing"); got != 2 {
+		t.Fatalf("exported tasks_executing = %d, want 2", got)
+	}
+
+	close(release)
+	p.Wait()
 }

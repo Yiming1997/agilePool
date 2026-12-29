@@ -115,10 +115,24 @@ scale-down stabilisation window.
 
 | metric | unit | use it when |
 | --- | --- | --- |
-| `agilepool_workers_demand_littlelaw` | concurrency (float) | recommended. Raw `arrivalRate × serviceTime / targetUtilization`, not rounded, and with no running, saturation, queue/backlog or capacity floors |
+| `agilepool_workers_demand_littlelaw` | concurrency (float) | recommended for pods with a high request rate. Raw `arrivalRate × serviceTime / targetUtilization`, not rounded, and with no running, saturation, queue/backlog or capacity floors |
+| `agilepool_workers_demand_instant` | concurrency (float) | recommended for pods with a low request rate. `runningTasks / targetUtilization + queuedTasks × serviceTime / demandHorizon`, built from live counters, so it does not inherit the arrival-rate quantization of the sampling window |
 | `agilepool_workers_target` | concurrency | works with any agilePool v2 release. Clamped to the capacity, so the scale-out step is quantised to `capacity / budget` |
 | `agilepool_workers_demand` | concurrency | legacy internal target. It includes the pool's own saturation, running-worker and queue-pressure floors, so use it for compatibility/debugging rather than a per-pod external budget |
 | `agilepool_tasks_queued` | tasks | coarse fallback. The unit is a task count, so the same budget means something different for 1 ms and for 100 ms tasks |
+
+The Little's law gauge derives its arrival rate from task counts sampled once
+per `statsSamplePeriod` (100 ms by default) and reduced to the median of the
+last `statsWindowSize` windows, so the rate is quantised to ten requests per
+second: a pod serving twelve requests per second reports ten, and a pod
+serving four reports zero — no demand at all, so an autoscaler never scales it
+out. The instant gauge does not estimate an arrival rate; it reads the live
+running-task count and the live queue depth, so its resolution is one
+concurrent task and a burst shows up as soon as the submissions are queued.
+`scaledobject-workers-instant.yaml` wires it up.
+
+The instant value is instantaneous, so keep the scale-down stabilisation
+window: it is what keeps a burst from turning into a flapping loop.
 
 `workers_demand_littlelaw` is the external-scaling signal. It is computed
 directly from the measured arrival rate and service time and deliberately

@@ -3,6 +3,7 @@ package agilepool
 import (
 	"context"
 	"fmt"
+	"math"
 	"runtime"
 	"strings"
 	"sync"
@@ -3113,5 +3114,123 @@ func TestWaitBlocksWhileFirstSubmitterPreempted(t *testing.T) {
 	case <-returned:
 	case <-time.After(5 * time.Second):
 		t.Fatal("Wait did not return after the pool drained")
+	}
+}
+
+// ==================== instant demand ====================
+
+// TestInstantDemandUsesExecutingOccupancy verifies the occupancy term of the
+// instant demand: the concurrency needed to keep serving the tasks that are
+// running right now is that concurrency divided by the target utilization. The
+// term needs no arrival-rate estimate, so it keeps its resolution at one
+// concurrent task.
+func TestInstantDemandUsesExecutingOccupancy(t *testing.T) {
+	p := NewPool(NewConfig(
+		WithWorkerNumCapacity(4),
+		WithTargetUtilization(0.8),
+	))
+	defer p.Close()
+
+	release := make(chan struct{})
+	started := make(chan struct{})
+	for i := 0; i < 2; i++ {
+		p.Submit(TaskFunc(func() error {
+			started <- struct{}{}
+			<-release
+			return nil
+		}))
+	}
+	<-started
+	<-started
+
+	want := 2.0 / 0.8
+	executing := p.GetExecutingTaskCount()
+	if executing != 2 {
+		t.Fatalf("executing task count = %d, want 2", executing)
+	}
+	if got := p.instantDemand(0, 0, executing); math.Abs(got-want) > 1e-9 {
+		t.Fatalf("instant demand = %v, want %v", got, want)
+	}
+	// Without a service-time measurement the queued term cannot be computed and
+	// is skipped, so a backlog does not inflate the demand.
+	if got := p.instantDemand(0, 100, executing); math.Abs(got-want) > 1e-9 {
+		t.Fatalf("instant demand without a service time = %v, want %v", got, want)
+	}
+
+	close(release)
+	p.Wait()
+}
+
+// TestInstantDemandAddsQueuedBacklog verifies the second term of the instant
+// demand: the workers that can finish the queued tasks within the demand
+// horizon.
+func TestInstantDemandAddsQueuedBacklog(t *testing.T) {
+	p := NewPool(NewConfig(
+		WithWorkerNumCapacity(1),
+		WithTaskQueueSize(16),
+		WithTargetUtilization(0.8),
+		WithDemandHorizon(time.Second),
+	))
+	defer p.Close()
+
+	release := make(chan struct{})
+	started := make(chan struct{})
+	p.Submit(TaskFunc(func() error {
+		close(started)
+		<-release
+		return nil
+	}))
+	<-started
+
+	// The single worker is busy, so these tasks wait in the handoff queue.
+	for i := 0; i < 4; i++ {
+		p.Submit(TaskFunc(func() error {
+			<-release
+			return nil
+		}))
+	}
+	waitFor(t, 2*time.Second, func() bool { return p.queuedTasks() == 4 }, "queued tasks did not accumulate")
+
+	serviceTime := 500 * time.Millisecond
+	queued := p.queuedTasks()
+	want := 1.0/0.8 + 4*serviceTime.Seconds()/1.0
+	if got := p.instantDemand(serviceTime, queued, p.GetExecutingTaskCount()); math.Abs(got-want) > 1e-9 {
+		t.Fatalf("instant demand = %v, want %v", got, want)
+	}
+
+	close(release)
+	p.Wait()
+}
+
+// TestExecutingTaskCountReturnsToZero verifies that the number of running
+// tasks is back to zero once the pool has drained, including after a
+// recovered panic.
+func TestExecutingTaskCountReturnsToZero(t *testing.T) {
+	p := NewPool(NewConfig(
+		WithWorkerNumCapacity(2),
+		WithPanicHandler(func(Task, any, []byte) {}),
+	))
+	defer p.Close()
+
+	p.Submit(TaskFunc(func() error { panic("boom") }))
+	p.Submit(TaskFunc(func() error { return nil }))
+	p.Wait()
+
+	if got := p.GetExecutingTaskCount(); got != 0 {
+		t.Fatalf("executing task counter = %d after the pool drained, want 0", got)
+	}
+}
+
+// TestDemandHorizonOption verifies that the demand horizon accepts positive
+// durations and ignores the rest.
+func TestDemandHorizonOption(t *testing.T) {
+	if got := NewConfig().demandHorizon; got != defaultDemandHorizon {
+		t.Fatalf("default demand horizon = %v, want %v", got, defaultDemandHorizon)
+	}
+	if got := NewConfig(WithDemandHorizon(0), WithDemandHorizon(-time.Second)).demandHorizon; got != defaultDemandHorizon {
+		t.Fatalf("non-positive horizons must be ignored, got %v", got)
+	}
+	if got := NewConfig(WithDemandHorizon(2 * time.Second)).demandHorizon; got != 2*time.Second {
+		t.Fatalf("demand horizon = %v, want 2s", got)
 	}
 }

@@ -223,6 +223,23 @@ type Pool struct {
 	// value before integer rounding. A zero value means there is no service
 	// time measurement yet.
 	scalerLittleLawDemand atomic.Uint64
+	// demandInstant is the occupancy-based external demand:
+	//
+	//	executingTasks / targetUtilization + queuedTasks * serviceTime / demandHorizon
+	//
+	// The first term is the concurrency the pool needs to keep serving the work
+	// it is running right now without exceeding the target utilization; the
+	// second term is the number of workers that can finish the queued work
+	// within the demand horizon.
+	//
+	// Unlike scalerLittleLawDemand it is not derived from per-window task
+	// counts, so it does not inherit the arrival-rate quantization of a short
+	// sampling window: its resolution is one concurrent task. It is stored as
+	// float64 bits so external autoscalers receive the value before rounding.
+	demandInstant atomic.Uint64
+	// serviceTimeNanos is the service time the scaler measured on its last
+	// tick, in nanoseconds. It is zero until the pool has finished a task.
+	serviceTimeNanos atomic.Int64
 	// blockedSubmitters counts the submitters currently waiting for room in the
 	// handoff queue. It is the only signal that the pool is saturated when the
 	// queue is too short to hold a backlog.
@@ -871,6 +888,40 @@ func (p *Pool) littleLawRawTarget(submitMed float64, serviceTime time.Duration) 
 	return submitMed / window * serviceTime.Seconds() / utilization
 }
 
+// instantDemand returns the occupancy-based external demand:
+//
+//	executingTasks / targetUtilization + queuedTasks * serviceTime / demandHorizon
+//
+// The first term is the concurrency the pool needs to keep serving the work it
+// is running right now without exceeding the target utilization. It is the
+// instantaneous Little's law: no arrival-rate estimate is involved, so the
+// resolution is one concurrent task.
+//
+// The second term is the number of workers that can finish the queued work
+// within the demand horizon. Queued tasks are counted as soon as they are
+// submitted, so a burst shows up in the demand immediately instead of waiting
+// for the next sampling window.
+//
+// Without a service-time measurement the queued term cannot be computed and is
+// skipped; the occupancy term does not depend on it.
+//
+// The caller passes the queued and running counts it already sampled, so both
+// terms describe the same instant.
+func (p *Pool) instantDemand(serviceTime time.Duration, queued, executing int64) float64 {
+	utilization := p.config.targetUtilization
+	if utilization <= 0 || utilization > 1 {
+		utilization = 1
+	}
+	demand := float64(executing) / utilization
+	if queued > 0 && serviceTime > 0 {
+		horizon := p.config.demandHorizon.Seconds()
+		if horizon > 0 {
+			demand += float64(queued) * serviceTime.Seconds() / horizon
+		}
+	}
+	return demand
+}
+
 // littleLawTarget implements Little's law for the pool's internal worker count:
 //
 //	target = ceil(arrivalRate * serviceTime / targetUtilization)
@@ -1015,6 +1066,7 @@ func (p *Pool) scaleIfNeeded() {
 	// outstanding backlog, instead of sizing the pool from a guess.
 	serviceTime := p.measureServiceTime()
 	p.scalerLittleLawDemand.Store(math.Float64bits(p.littleLawRawTarget(submitMed, serviceTime)))
+	p.serviceTimeNanos.Store(int64(serviceTime))
 
 	bufDepth := p.taskBuf.Len()
 
@@ -1023,6 +1075,11 @@ func (p *Pool) scaleIfNeeded() {
 	// overflow buffer. It is sampled once per tick and shared by the backlog
 	// pressure, the backlog-weighted target and the drain target.
 	queued := p.queuedTasks()
+
+	// The occupancy-based external demand is published next to the Little's law
+	// gauge, but it is computed from live counters instead of from the sampled
+	// rates: the two must not share an error.
+	p.demandInstant.Store(math.Float64bits(p.instantDemand(serviceTime, queued, p.executingTaskCount(queued))))
 
 	// totalBacklog uses pendingTasks (atomic), covering all submitted
 	// tasks that have not completed yet, including submitters blocked on
@@ -1564,6 +1621,67 @@ func (p *Pool) GetScalerLittleLawDemand() float64 {
 	return math.Float64frombits(p.scalerLittleLawDemand.Load())
 }
 
+// GetScalerInstantDemand returns the occupancy-based external demand:
+//
+//	executingTasks / targetUtilization + queuedTasks * serviceTime / demandHorizon
+//
+// The first term is the concurrency the pool needs to keep serving the work it
+// is running right now without exceeding the target utilization; the second
+// term is the number of workers that can finish the queued tasks within the
+// demand horizon (WithDemandHorizon). The running tasks are derived from the
+// counters the pool already keeps, so the estimate adds no work to the
+// submission path.
+//
+// It is meant for external autoscalers that cannot use the Little's law gauge.
+// That gauge is derived from per-window task counts, so with the default 100ms
+// sampling window its arrival rate is quantized to ten requests per second: a
+// pod serving fewer than five requests per second reports no demand at all,
+// and one serving twelve reports ten. This estimate is built from live
+// counters, so its resolution is one concurrent task.
+//
+// The value is a snapshot of the pool's last scaler tick. It is zero while the
+// pool is idle.
+func (p *Pool) GetScalerInstantDemand() float64 {
+	return math.Float64frombits(p.demandInstant.Load())
+}
+
+// GetExecutingTaskCount returns the number of tasks that are currently running
+// inside a worker.
+//
+// It is derived from the counters the pool already keeps: the outstanding
+// tasks minus the ones waiting in the handoff queues and the ones whose
+// submitter is still waiting for room. Nothing is counted twice, so the
+// demand estimate that uses it costs no extra work on the submission path.
+//
+// Unlike GetRunningWorkersNum it does not count workers that are fetching a
+// task or the warm standby workers parked on the wake channel.
+func (p *Pool) GetExecutingTaskCount() int64 {
+	return p.executingTaskCount(p.queuedTasks())
+}
+
+// executingTaskCount returns the number of running tasks, given the number of
+// queued tasks the caller already sampled.
+//
+// The outstanding count holds the queued tasks, the running tasks and the
+// tasks of the submitters that are still waiting for room in the handoff
+// queue, so the running ones are what remains.
+func (p *Pool) executingTaskCount(queued int64) int64 {
+	executing := atomic.LoadInt64(&p.pendingTasks) - queued - p.blockedSubmitters.Load()
+	if executing < 0 {
+		// The counters are read one after the other, so a concurrent
+		// submission can make the difference negative for an instant.
+		return 0
+	}
+	return executing
+}
+
+// GetServiceTime returns the service time the scaler measured on its last
+// tick: the median duration of the recently finished tasks. It is zero until
+// the pool has finished a task.
+func (p *Pool) GetServiceTime() time.Duration {
+	return time.Duration(p.serviceTimeNanos.Load())
+}
+
 // GetPendingTaskCount returns unfinished tasks, including queued tasks,
 // worker-held tasks and submissions still waiting for queue space.
 func (p *Pool) GetPendingTaskCount() int64 {
@@ -1671,4 +1789,4 @@ func (p *Pool) IsClosed() bool {
 		return true
 	}
 	return false
-} 
+}

@@ -58,7 +58,7 @@ func configure(opts []Option) (string, error) {
 	return prefix, nil
 }
 
-// WriteText writes fourteen metrics in a fixed order, including HELP and TYPE.
+// WriteText writes seventeen metrics in a fixed order, including HELP and TYPE.
 // Values are independent concurrent snapshots, not a transactional view.
 // Register the collector before submissions begin. Invalid name options or a
 // nil collector/pool/writer return an error before writing.
@@ -99,6 +99,7 @@ func writeText(w io.Writer, c *Collector, prefix string) error {
 		{"tasks_completed_total", "counter", "Finished tasks observed since registration, including panics and cancellation skips.", c.GetCompletedTaskCount()},
 		{"tasks_rejected_total", "counter", "Non-nil tasks refused before acceptance since collector registration.", c.GetRejectedTaskCount()},
 		{"tasks_queued", "gauge", "Tasks in handoff shards and overflow buffer, excluding worker-prefetched tasks.", p.GetQueuedTaskCount()},
+		{"tasks_executing", "gauge", "Tasks currently running inside a worker, excluding workers that are fetching a task or parked on the wake channel.", p.GetExecutingTaskCount()},
 		{"task_queue_capacity", "gauge", "Configured handoff capacity, excluding overflow and shard rounding.", int64(p.GetTaskQueueCapacity())},
 		{"worker_capacity", "gauge", "Configured maximum running workers.", p.GetCapacity()},
 		{"tasks_pending", "gauge", "Unfinished tasks, including worker-held tasks and blocked submissions.", p.GetPendingTaskCount()},
@@ -110,11 +111,27 @@ func writeText(w io.Writer, c *Collector, prefix string) error {
 			return err
 		}
 	}
+	writeFloat := func(name, help string, value float64) error {
+		if _, err := fmt.Fprintf(bw, "# HELP %s %s\n# TYPE %s gauge\n%s %s\n",
+			name, escapeHelp(help), name, name,
+			strconv.FormatFloat(value, 'g', -1, 64)); err != nil {
+			return err
+		}
+		return nil
+	}
 	name := prefix + "workers_demand_littlelaw"
 	help := "Unrounded per-pod Little's law demand: arrivalRate * serviceTime / targetUtilization, with no running, saturation, queue/backlog or capacity floor. Zero until a service-time measurement exists."
-	if _, err := fmt.Fprintf(bw, "# HELP %s %s\n# TYPE %s gauge\n%s %s\n",
-		name, escapeHelp(help), name, name,
-		strconv.FormatFloat(p.GetScalerLittleLawDemand(), 'g', -1, 64)); err != nil {
+	if err := writeFloat(name, help, p.GetScalerLittleLawDemand()); err != nil {
+		return err
+	}
+	name = prefix + "workers_demand_instant"
+	help = "Occupancy-based per-pod demand: executingTasks / targetUtilization + queuedTasks * serviceTime / demandHorizon. Built from live counters, so it does not inherit the arrival-rate quantization of the sampling window."
+	if err := writeFloat(name, help, p.GetScalerInstantDemand()); err != nil {
+		return err
+	}
+	name = prefix + "service_time_seconds"
+	help = "Median duration of the recently finished tasks, in seconds. Zero until the pool has finished a task."
+	if err := writeFloat(name, help, p.GetServiceTime().Seconds()); err != nil {
 		return err
 	}
 	return bw.Flush()

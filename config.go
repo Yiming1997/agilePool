@@ -39,6 +39,17 @@ const defaultDrainHorizon = 15 * time.Millisecond
 // standing queue; 0.8 leaves 20% headroom for that variance.
 const defaultTargetUtilization = 0.8
 
+// defaultDemandHorizon is the default time the occupancy-based external demand
+// aims to spend clearing the tasks that are currently queued. The demand is
+//
+//	executingTasks / targetUtilization + queuedTasks * serviceTime / demandHorizon
+//
+// The second term is the number of workers that can finish the queued work
+// within the horizon. A horizon of one second is a policy choice, not a
+// sampling window: the estimate does not depend on statsSamplePeriod, so it
+// keeps its resolution at low arrival rates.
+const defaultDemandHorizon = time.Second
+
 // Supported lock implementations for the idle-worker container.
 const (
 	MutexLock LockType = iota // sync.Mutex (default, compatible with existing behavior)
@@ -92,7 +103,12 @@ type Config struct {
 	// that can finish the queued work within the horizon. It only applies to
 	// ScalingBacklog. See WithDrainHorizon.
 	drainHorizon time.Duration
-	panicHandler PanicHandler // custom task-panic handler (nil keeps default logging)
+	// demandHorizon is the time the occupancy-based external demand aims to
+	// spend clearing the queued tasks. It only affects the published
+	// instant-demand gauge, never the pool's own worker target. See
+	// WithDemandHorizon.
+	demandHorizon time.Duration
+	panicHandler  PanicHandler // custom task-panic handler (nil keeps default logging)
 }
 
 // ConfigOption mutates a Config while NewConfig is building it.
@@ -136,6 +152,7 @@ func NewConfig(opts ...ConfigOption) *Config {
 		scalingMode:              ScalingLittleLaw,
 		targetUtilization:        defaultTargetUtilization,
 		drainHorizon:             defaultDrainHorizon,
+		demandHorizon:            defaultDemandHorizon,
 	}
 	for _, opt := range opts {
 		opt(config)
@@ -385,6 +402,35 @@ func WithDrainHorizon(d time.Duration) ConfigOption {
 	return func(c *Config) {
 		if d > 0 {
 			c.drainHorizon = d
+		}
+	}
+}
+
+// WithDemandHorizon sets the time the occupancy-based external demand aims to
+// spend clearing the tasks that are currently queued. The published
+// instant-demand gauge is
+//
+//	executingTasks / targetUtilization + queuedTasks * serviceTime / demandHorizon
+//
+// The first term is the concurrency the pool needs to keep serving the work it
+// is running right now without exceeding the target utilization; the second
+// term is the number of workers that can finish the queued work within the
+// horizon. A short horizon raises the demand faster when work piles up, a long
+// horizon lets more work wait in the queue.
+//
+// The horizon is a policy parameter, not a sampling window: unlike the
+// Little's law gauge, which is derived from per-window task counts, this
+// estimate does not depend on statsSamplePeriod and therefore keeps its
+// resolution at low arrival rates.
+//
+// The option only affects the published demand; it never changes the pool's
+// own worker target.
+//
+// Non-positive values are ignored.
+func WithDemandHorizon(d time.Duration) ConfigOption {
+	return func(c *Config) {
+		if d > 0 {
+			c.demandHorizon = d
 		}
 	}
 }
