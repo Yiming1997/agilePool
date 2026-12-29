@@ -537,6 +537,12 @@ func (p *Pool) submit(ctx context.Context, task Task, block bool) bool {
 		p.dispatchTaskRejectedFor(ctx, task)
 		return false
 	case taskBufferFull:
+		// TrySubmit can use the overflow buffer but must not wait for space.
+		if !block {
+			p.done()
+			p.dispatchTaskRejectedFor(ctx, task)
+			return false
+		}
 		// Once both queues are saturated, do not use a bare channel send:
 		// SubmitCtx promises that cancellation interrupts this wait. Listening
 		// for pool shutdown also prevents a blocked submitter from being left
