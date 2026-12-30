@@ -421,14 +421,12 @@ func (p *Pool) submit(ctx context.Context, task Task, block bool) bool {
 	}
 	atomic.AddInt64(&p.submitCount, 1)
 
-	// Cold start: if no goroutine is running, spawn one immediately. When
-	// submit-driven growth is active, the enqueue path below starts a worker
-	// for every submission (up to the burst allowance) instead.
-	if !(block && p.submitGrowth) && atomic.LoadInt64(&p.runningWorkersNum) == 0 {
-		if atomic.CompareAndSwapInt64(&p.runningWorkersNum, 0, 1) {
-			w := p.workerPool.Get().(*worker)
-			p.startWorker(w)
-		}
+	// A blocking pool may need a worker to make room before it can enqueue.
+	// With submit-driven growth the burst path below handles that instead.
+	nonblock := p.config.workMode == NONBLOCK
+	useBurst := block && p.submitGrowth
+	if !nonblock && !useBurst {
+		p.startOneWorker(1)
 	}
 	hookCtx := context.Background()
 	if wrapped, ok := task.(*contextTask); ok {
@@ -437,10 +435,16 @@ func (p *Pool) submit(ctx context.Context, task Task, block bool) bool {
 	p.dispatchHook(func(h Hooks) {
 		h.DispatchTaskSubmitted(hookCtx)
 	})
-	if p.config.workMode == NONBLOCK {
+	if nonblock {
 		q := p.nextShard()
 		select {
 		case q <- task:
+			// NONBLOCK returns before the burst path. Start just one worker
+			// after enqueue so it cannot exit before the task arrives. Honor
+			// a zero burst limit for calls that would use the burst path.
+			if !useBurst || p.config.burstSpawnLimit > 0 {
+				p.startOneWorker(1)
+			}
 			p.dispatchTaskEnqueuedFor(task)
 			p.signalWarm()
 			return true
@@ -468,9 +472,8 @@ func (p *Pool) submit(ctx context.Context, task Task, block bool) bool {
 		// The rule is "a queued task justifies a worker": a worker is added only
 		// while the outstanding task count exceeds the worker count, so the pool
 		// converges on the work that actually exists instead of a fixed growth
-		// step. Capacity is still the hard limit, and TrySubmit keeps its
-		// promise because it never takes this branch (!block returns above).
-		if block && p.submitGrowth &&
+		// step. Capacity is still the hard limit. TrySubmit skips burst growth.
+		if useBurst &&
 			(atomic.LoadInt64(&p.warmIdle) == 0 ||
 				atomic.LoadInt64(&p.pendingTasks) > atomic.LoadInt64(&p.warmIdle)) {
 			p.tryBurstSpawn()
@@ -480,7 +483,7 @@ func (p *Pool) submit(ctx context.Context, task Task, block bool) bool {
 	}
 
 	// The handoff queue is full as well: same shortfall, same fix.
-	if block && p.submitGrowth {
+	if useBurst {
 		p.tryBurstSpawn()
 	}
 
@@ -702,18 +705,13 @@ func (p *Pool) backlogExceedsWorkforce() bool {
 	return atomic.LoadInt64(&p.pendingTasks) > atomic.LoadInt64(&p.runningWorkersNum)
 }
 
-// tryBurstSpawn is the submit path's only way to add a worker. It draws on the
-// cold-start allowance, so a burst fans out at once while a pool that stays busy
-// grows through the scaler.
-//
-// The allowance is checked here rather than at the call site: the limit belongs
-// to the operation, so a caller added later cannot bypass it by calling the raw
-// primitive.
+// tryBurstSpawn starts a worker from the cold-start allowance so a burst
+// fans out at once while a pool that stays busy grows through the scaler.
 func (p *Pool) tryBurstSpawn() bool {
 	if !p.takeSpawnBudget() {
 		return false
 	}
-	if !p.startOneWorker() {
+	if !p.startOneWorker(p.capacity) {
 		// Nothing was started (capacity reached), so the allowance is still
 		// there for the next submission.
 		atomic.AddInt64(&p.spawnBudget, 1)
@@ -743,16 +741,16 @@ func (p *Pool) refillSpawnBudget() {
 	atomic.StoreInt64(&p.spawnBudget, int64(p.config.burstSpawnLimit))
 }
 
-// startOneWorker starts a single worker right now, reusing an idle one when
-// there is one. It enforces capacity but no policy: callers decide whether a
-// worker is warranted. Capacity is checked under the same lock the scaler uses so
-// the two paths cannot overshoot together.
-func (p *Pool) startOneWorker() bool {
-	if atomic.LoadInt64(&p.runningWorkersNum) >= p.capacity {
+// startOneWorker starts a worker up to limit, reusing an idle one if available.
+// Cold starts need only one worker. Bursts can grow up to the pool capacity.
+// Recheck under the scaler lock so concurrent starts cannot overshoot.
+func (p *Pool) startOneWorker(limit int64) bool {
+	limit = min(limit, p.capacity)
+	if atomic.LoadInt64(&p.runningWorkersNum) >= limit {
 		return false
 	}
 	p.lock.Lock()
-	if atomic.LoadInt64(&p.runningWorkersNum) >= p.capacity {
+	if atomic.LoadInt64(&p.runningWorkersNum) >= limit {
 		p.lock.Unlock()
 		return false
 	}
