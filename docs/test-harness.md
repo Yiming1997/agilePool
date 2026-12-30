@@ -240,8 +240,8 @@ benchmarking it. They share three design rules:
    known capacity and mostly `queue == task count`, so invariants are
    deterministic (the direct channel path fires Enqueued exactly once per
    task) and Close can be exercised without touching the session `--pool`.
-   `henqueue` is the exception on purpose: it uses a queue far smaller than
-   the task count to force the overflow-buffer path and asserts that
+   `henqueue` enables `WithOverflowBuffer()` and holds workers until the
+   queued count exceeds the single handoff shard's capacity. It checks that
    Enqueued still fires exactly once per accepted task there, that a slow
    Enqueued callback does not stall the pool, and that a reentrant Enqueued
    callback does not deadlock.
@@ -264,7 +264,7 @@ benchmarking it. They share three design rules:
 | `hcount` | with N callbacks × M tasks: every event counter lands on N·M, no loss/duplication; tasks executed == M; no goroutine leak |
 | `hpanic` | callbacks (bundled `Hooks`) or whole dispatch (hostile impl) panicking at each stage still let the pool execute, drain, and Close; at callback level the panicking callback is sandwiched between two counter sets, so both siblings must see every event (a recover path that panics itself starves the second set); follow-up burst after detaching hooks also runs; post-close submissions stay silent |
 | `horder` | per id (carried via `SubmitCtx`): Submitted is the first event, Started precedes Completed, no duplicates; ctx payload reaches all events; Completed delivers the exact panic value (nil otherwise) |
-| `hctx` | ctx payloads reach all events; already-canceled contexts fire nothing; cancel-while-queued still yields Started == Completed per dequeued task and a clean drain |
+| `hctx` | Context markers reach all four task events. Pre-canceled submissions leave these counters unchanged. Canceling an admitted batch while the worker waits in Started skips every task body and preserves all four event counts. |
 | `hblock` | callbacks sleeping `delay-us` never deadlock the pool and every event counter is exact |
 | `hchurn` | registration burst from many goroutines happens strictly before any dispatch; pre-registered and burst hooks then all see every event exactly (no loss/duplication through the contended window); a fresh `Hooks` instance afterwards accounts exactly |
 | `hreenter` | hooks that submit new tasks (bounded by `budget`/`depth`) drain with exact counters for originals + reentries |

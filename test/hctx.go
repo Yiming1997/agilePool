@@ -5,8 +5,8 @@ package main
 //  1. live markers: SubmitCtx payloads must reach all four events unchanged
 //     (the pool unwraps contextTask for hooks on the submit and worker
 //     paths; a lost/unwrapped ctx would drop the marker).
-//  2. already-canceled ctx: SubmitCtx rejects it before any hook fires —
-//     the counters must not move at all.
+//  2. already-canceled ctx: SubmitCtx rejects it without firing any of
+//     the four task events counted here.
 //  3. cancel while queued: tasks still get Started/Completed exactly once
 //     each (the worker always starts and finishes what it dequeues, even
 //     when the body is skipped via the canceled context), the pool drains,
@@ -56,7 +56,7 @@ func (hctxPlugin) Run(ctx context.Context, rt *Runtime, args []string) error {
 	var executed atomic.Int64
 	var cnt counters
 
-	install := func(p *agilepool.Pool) error {
+	newHooks := func() *hook.Hooks {
 		h := hook.NewHooks()
 		h.AddTaskSubmitted(func(ctx context.Context) {
 			if _, ok := ctx.Value(ctxMarkerKey{}).(int); !ok {
@@ -79,12 +79,12 @@ func (hctxPlugin) Run(ctx context.Context, rt *Runtime, args []string) error {
 			}
 		})
 		cnt.addTo(h, 1)
-		return p.SetHook(h)
+		return h
 	}
 
 	// Wave 1: live marker propagation with all events firing.
 	p1 := newScenarioPool(500, int64(num))
-	if err := install(p1); err != nil {
+	if err := p1.SetHook(newHooks()); err != nil {
 		return err
 	}
 	for i := 0; i < num; i++ {
@@ -114,9 +114,9 @@ func (hctxPlugin) Run(ctx context.Context, rt *Runtime, args []string) error {
 	p1.SetHook(nil)
 	p1.Close()
 
-	// Wave 2: already-canceled contexts must be rejected before any hook.
+	// Wave 2: pre-canceled submissions leave the four counters unchanged.
 	p2 := newScenarioPool(8, 64)
-	if err := install(p2); err != nil {
+	if err := p2.SetHook(newHooks()); err != nil {
 		return err
 	}
 	canceled, cancelFn := context.WithCancel(context.Background())
@@ -134,43 +134,45 @@ func (hctxPlugin) Run(ctx context.Context, rt *Runtime, args []string) error {
 	p2.SetHook(nil)
 	p2.Close()
 
-	// Wave 3: cancel while tasks are queued. Two slow workers and a small
-	// queue guarantee a backlog; cancel lands mid-drain.
-	p3 := newScenarioPool(2, 16)
-	if err := install(p3); err != nil {
+	// Wave 3: give the entire batch room to queue under strict backpressure.
+	// Hold the worker in Started until cancellation so even the first task
+	// checks its context only after every submission has been accepted.
+	p3 := newScenarioPool(1, int64(queued))
+	live, stop := context.WithCancel(context.Background())
+	defer stop()
+	h := newHooks()
+	h.AddTaskStarted(func(context.Context) { <-live.Done() })
+	if err := p3.SetHook(h); err != nil {
+		p3.Close()
 		return err
 	}
-	live, stop := context.WithCancel(context.Background())
-	go func() {
-		time.Sleep(15 * time.Millisecond)
-		stop()
-	}()
 	executed.Store(0)
 	for i := 0; i < queued; i++ {
 		ctx := context.WithValue(live, ctxMarkerKey{}, i)
 		p3.SubmitCtx(ctx, agilepool.TaskFunc(func() error {
 			executed.Add(1)
-			time.Sleep(15 * time.Millisecond)
 			return nil
 		}))
 	}
-	if !drain(p3, 30*time.Second) {
-		return fmt.Errorf("[cancel-queued] pool did not drain: a canceled context stranded a submitter or worker")
+	stop()
+	drained := drain(p3, 30*time.Second)
+	p3.Close()
+	if !drained {
+		return fmt.Errorf("[cancel-queued] pool did not drain after cancellation")
 	}
 	s3, e3, st3, c3 := cnt.snapshot()
-	ds, de, dst, dc := s3-s1, e3-e1, st3-st1, c3-c1
+	ds, de, dst, dc := s3-s2, e3-e2, st3-st2, c3-c2
+	want := int64(queued)
+	if err := report("hctx", rt, ds == want && de == want && dst == want && dc == want,
+		"[cancel-queued] submitted=%d enqueued=%d started=%d completed=%d, want all == %d",
+		ds, de, dst, dc, queued); err != nil {
+		return err
+	}
 	execDone := executed.Load()
-	if err := report("hctx", rt, dst == dc && dst == int64(queued),
-		"[cancel-queued] started=%d completed=%d of %d queued: every dequeued task completes exactly once",
-		dst, dc, queued); err != nil {
+	if err := report("hctx", rt, execDone == 0,
+		"[cancel-queued] %d/%d canceled task bodies ran, want 0", execDone, queued); err != nil {
 		return err
 	}
-	if err := report("hctx", rt, execDone <= int64(queued) && de <= ds && dst <= ds,
-		"[cancel-queued] %d/%d bodies ran before cancellation, hooks stayed symmetric", execDone, queued); err != nil {
-		return err
-	}
-	p3.SetHook(nil)
-	p3.Close()
 
 	if err := report("hctx", rt, badCtx.Load() == 0,
 		"ctx payload lost across %d hook invocations", badCtx.Load()); err != nil {

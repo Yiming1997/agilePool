@@ -1,21 +1,7 @@
 package main
 
-// henqueue stress-tests OnTaskEnqueued on the overflow-buffer path, which the
-// rest of the family deliberately avoids by sizing queue == task count. With
-// a small queue and slow tasks most submissions end up in the chunked buffer,
-// where the current library has two known problems:
-//
-//   - tasks a worker pulls out of the buffer via PopBatch never fire Enqueued
-//     (the event is skipped), so Enqueued accounting is wrong under backlog;
-//   - when a buffered task is forwarded to the channel, Enqueued is dispatched
-//     while taskBuf's lock is held, so a slow callback stalls the buffer and a
-//     reentrant callback that submits again can self-deadlock on the
-//     non-reentrant mutex.
-//
-// The scenario asserts the contract the event is supposed to honour — exactly
-// one Enqueued per accepted task, callbacks free to block or resubmit — so it
-// fails (rather than masks) while the library violates it. Both waves run
-// even when the first one fails:
+// henqueue stress-tests OnTaskEnqueued on the opt-in overflow-buffer path.
+// Both waves run even when the first one fails.
 //
 //  1. accounting: all four counters land on num even though the queue is far
 //     smaller than the submission count; a slow Enqueued callback must not
@@ -112,9 +98,8 @@ func (henqueuePlugin) Run(ctx context.Context, rt *Runtime, args []string) error
 
 	baseline := goroutineBaseline()
 
-	// Both waves run even when one fails; the process must not settle
-	// goroutines after a wave failure because a reentrant deadlock leaves a
-	// submitter wedged on the buffer lock until the process exits.
+	// Run both waves for diagnostics. A timed-out submitter may still be
+	// blocked, so only check for goroutine leaks after both waves pass.
 	var failures []string
 	if err := overflowWave(rt, num, workers, queue, delayUs); err != nil {
 		failures = append(failures, err.Error())
@@ -133,11 +118,15 @@ func (henqueuePlugin) Run(ctx context.Context, rt *Runtime, args []string) error
 	return report("henqueue", rt, true, "overflow-buffer Enqueued semantics stable")
 }
 
-// overflowWave asserts exact accounting through the overflow buffer. One slow
-// worker and a tiny queue guarantee a backlog, so most tasks travel through
-// the buffer; every accepted task must still fire Enqueued exactly once.
+// Use one shard so the configured queue size is the exact handoff capacity.
+func newEnqueuePool(workers, queue int) *agilepool.Pool {
+	return newScenarioPool(int64(workers), int64(queue),
+		agilepool.WithTaskQueueShards(1), agilepool.WithOverflowBuffer())
+}
+
 func overflowWave(rt *Runtime, num, workers, queue, delayUs int) error {
-	p := newScenarioPool(int64(workers), int64(queue))
+	p := newEnqueuePool(workers, queue)
+	defer p.Close()
 	h := hook.NewHooks()
 	var cnt counters
 	cnt.addTo(h, 1)
@@ -151,26 +140,33 @@ func overflowWave(rt *Runtime, num, workers, queue, delayUs int) error {
 	}
 
 	var executed atomic.Int64
-	// Track the peak channel occupancy during submission: one slow worker and
-	// a tiny queue guarantee the channel hits capacity, which is the
-	// observable proof that the backlog overflowed into the buffer. Checking
-	// only after the loop would race with the worker draining a slot.
-	maxQueueLen := 0
-	for i := 0; i < num; i++ {
-		if l := p.GetTaskQueueLen(); l > maxQueueLen {
-			maxQueueLen = l
+	// Hold workers until the queued count exceeds the handoff capacity.
+	// A full channel alone does not prove a task reached the overflow buffer.
+	release := make(chan struct{})
+	task := agilepool.TaskFunc(func() error {
+		<-release
+		executed.Add(1)
+		time.Sleep(time.Millisecond)
+		return nil
+	})
+	remaining := num
+	var queued int64
+	for remaining > 0 && queued <= int64(queue) {
+		// Never wait for space while the workers are held by this loop.
+		if !p.TrySubmit(task) {
+			close(release)
+			return fmt.Errorf("[overflow] submission rejected before reaching the buffer")
 		}
-		p.Submit(agilepool.TaskFunc(func() error {
-			executed.Add(1)
-			time.Sleep(time.Millisecond)
-			return nil
-		}))
+		remaining--
+		queued = p.GetQueuedTaskCount()
 	}
-	if err := report("henqueue", rt,
-		maxQueueLen == p.GetTaskQueueCapacity(),
-		"[overflow] channel hit capacity during submission (max len=%d cap=%d): overflow buffer exercised",
-		maxQueueLen, p.GetTaskQueueCapacity()); err != nil {
+	close(release)
+	if err := report("henqueue", rt, queued > int64(queue),
+		"[overflow] queued=%d handoff capacity=%d, want queued > capacity", queued, queue); err != nil {
 		return err
+	}
+	for range remaining {
+		p.Submit(task)
 	}
 	if !drain(p, 60*time.Second) {
 		return fmt.Errorf("[overflow] pool did not drain within 60s")
@@ -191,8 +187,6 @@ func overflowWave(rt *Runtime, num, workers, queue, delayUs int) error {
 		"[overflow] tasks executed %d == num %d", executed.Load(), num); err != nil {
 		return err
 	}
-	p.SetHook(nil)
-	p.Close()
 	return nil
 }
 
@@ -220,13 +214,10 @@ func reentrantWave(rt *Runtime, num, reenter, workers, queue, submitters, rtaskU
 	return nil
 }
 
-// reentrantAttempt is one fresh-pool reentrancy attempt. It reports a true
-// deadlock separately from ordinary assertion failures: a wedged attempt must
-// stop the wave at once, because its submitter still holds the old pool's
-// buffer lock. Each attempt's submit loop runs on a watchdog goroutine, so a
-// wedged Submit reports FAIL instead of hanging the process.
+// reentrantAttempt reports a submission timeout separately so the caller
+// can stop before it leaves more submitters blocked.
 func reentrantAttempt(rt *Runtime, attempt, num, reenter, workers, queue, submitters, rtaskUs int) (bool, error) {
-	p := newScenarioPool(int64(workers), int64(queue))
+	p := newEnqueuePool(workers, queue)
 	h := hook.NewHooks()
 	var cnt counters
 	cnt.addTo(h, 1)
@@ -277,10 +268,9 @@ func reentrantAttempt(rt *Runtime, attempt, num, reenter, workers, queue, submit
 	select {
 	case <-submitDone:
 	case <-time.After(10 * time.Second):
-		// Do NOT Close here: Close takes the same buffer lock the wedged
-		// submitter holds. The harness exits the process on the error.
+		// Close takes the buffer lock, which a stuck callback might hold.
 		return true, report("henqueue", rt, false,
-			"[reentrant] attempt %d: submitter deadlocked after %d submissions with %d submitters: reentrant Enqueued dispatch re-entered the buffer lock (reentered=%d)",
+			"[reentrant] attempt %d: timed out after %d submissions with %d submitters (reentered=%d)",
 			attempt, cnt.Submitted.Load(), submitters, reentered.Load())
 	}
 	if !drain(p, 60*time.Second) {
