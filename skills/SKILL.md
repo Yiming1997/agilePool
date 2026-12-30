@@ -16,7 +16,11 @@ grows and shrinks itself from measured rates. Key traits, as implemented today:
   `GetScalerDemand()`; both are internal worker-sizing decisions that still include the
   running/saturation/queue floors. `GetScalerLittleLawDemand()` and the
   `agilepool_workers_demand_littlelaw` gauge publish the raw, unrounded per-pod
-  `arrivalRate * serviceTime / targetUtilization` value for external autoscalers.
+  `arrivalRate * serviceTime / targetUtilization` value for external autoscalers;
+  `GetScalerInstantDemand()` and `agilepool_workers_demand_instant` publish the
+  occupancy-based alternative (`executingTasks / targetUtilization + queuedTasks × serviceTime /
+  demandHorizon`), which does not inherit the arrival-rate quantization of the sampling window and
+  is the recommended external signal.
   **Little's law is the default formula**
   (`ceil(arrivalRate × serviceTime / targetUtilization)`, raised by a saturation bump while tasks
   wait); `WithBacklogScaling()` selects the older
@@ -214,6 +218,9 @@ pool.GetRunningWorkersNum() int64   // workers counted as running (includes warm
 pool.GetScalerTarget()       int64   // workers the adaptive scaler wants this pool to have
 pool.GetScalerDemand()       int64   // the same decision before the worker capacity clamp
 pool.GetScalerLittleLawDemand() float64 // raw unrounded per-pod Little's law value for external autoscaling
+pool.GetScalerInstantDemand() float64   // occupancy-based per-pod demand: executing/u + queued*W/horizon
+pool.GetExecutingTaskCount()   int64   // tasks currently running inside a worker
+pool.GetServiceTime()      time.Duration // median duration of the recently finished tasks
 pool.GetWorkerCreateCount() int64   // lifetime allocations from sync.Pool.New (cumulative)
 pool.GetIdleWorkerCount()   int64   // idle container + warm workers parked on the wake channel
 pool.GetTaskQueueLen()      int     // tasks in handoff shards only — excludes the chunked buffer
@@ -238,12 +245,35 @@ outstanding backlog and includes the running, saturation and queue-pressure floo
 rounding. Use it for compatibility and diagnosing the pool's own worker-sizing decision, not as a
 per-pod external autoscaling signal.
 
-`GetScalerLittleLawDemand()` is the external signal: the unrounded per-pod
+`GetScalerLittleLawDemand()` is one of the two external signals: the unrounded per-pod
 `arrivalRate * serviceTime / targetUtilization`, with no running-worker, saturation, queue/backlog
 or capacity floor. The metrics package exports it as
 `agilepool_workers_demand_littlelaw`. Sum it over ready pods and divide by the per-pod concurrency
 budget. A budget equal to `GetCapacity()` aligns a pod with the 0.8 target utilization; a smaller
 budget deliberately leaves more headroom.
+
+Its arrival rate is derived from task counts sampled once per `statsSamplePeriod` (100ms by default)
+and reduced to the median of the last `statsWindowSize` windows, so the rate is quantized to ten
+requests per second: twelve rps is reported as ten, and four rps is reported as zero (no demand at
+all). `GetScalerInstantDemand()` is the recommended signal for low-rate pods:
+
+```go
+demand = executingTasks / targetUtilization + queuedTasks * serviceTime / demandHorizon
+```
+
+It reads the live running-task count and the live queue depth, so its resolution is one concurrent
+task and a burst shows up as soon as the submissions are queued. The metrics package exports it as
+`agilepool_workers_demand_instant`, plus `agilepool_tasks_executing` and
+`agilepool_service_time_seconds`. `WithDemandHorizon(d)` (default 1s) sets the time it aims to spend
+clearing the queued tasks; it is a policy parameter, not a sampling window, and it never changes the
+pool's own worker target. The value is instantaneous, so keep the usual HPA/KEDA stabilization
+windows.
+
+Default recommendation: point external autoscaling at `agilepool_workers_demand_instant`
+(or `agilepool_workers_demand_littlelaw` when the per-pod request rate is high enough to be
+measured accurately). The instant gauge is also the one to watch when the pool is saturated: the
+Little's law gauge only sees the arrival rate the pool *accepts*, while the queued term of the
+instant gauge grows with the backlog.
 
 The backlog heuristics are still available with `WithBacklogScaling()` for a pool that must drain a
 queue as fast as possible rather than run at a steady duty cycle. Their target grows with the queue

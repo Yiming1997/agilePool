@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"math"
 	"reflect"
 	"runtime"
 	"strings"
@@ -2165,5 +2166,85 @@ func TestAgilePoolConcurrentWaiters(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("concurrent Wait calls did not all return")
+	}
+}
+
+// TestAgilePoolInstantDemandTracksRunningTasks verifies that the published
+// occupancy-based demand follows the tasks the pool is running, and that it
+// returns to zero once the pool has drained.
+func TestAgilePoolInstantDemandTracksRunningTasks(t *testing.T) {
+	pool := agilepool.NewPool(agilepool.NewConfig(
+		agilepool.WithWorkerNumCapacity(4),
+		agilepool.WithTargetUtilization(0.8),
+	))
+	defer pool.Close()
+
+	release := make(chan struct{})
+	started := make(chan struct{})
+	for i := 0; i < 2; i++ {
+		pool.Submit(agilepool.TaskFunc(func() error {
+			started <- struct{}{}
+			<-release
+			return nil
+		}))
+	}
+	<-started
+	<-started
+
+	want := 2.0 / 0.8
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if math.Abs(pool.GetScalerInstantDemand()-want) < 1e-6 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := pool.GetScalerInstantDemand(); math.Abs(got-want) > 1e-6 {
+		t.Fatalf("instant demand = %v, want %v", got, want)
+	}
+	if got := pool.GetExecutingTaskCount(); got != 2 {
+		t.Fatalf("executing task count = %d, want 2", got)
+	}
+
+	close(release)
+	pool.Wait()
+
+	if got := pool.GetExecutingTaskCount(); got != 0 {
+		t.Fatalf("executing task count = %d after the pool drained, want 0", got)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if pool.GetScalerInstantDemand() == 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := pool.GetScalerInstantDemand(); got != 0 {
+		t.Fatalf("instant demand = %v after the pool drained, want 0", got)
+	}
+}
+
+// TestAgilePoolServiceTimeGetterReportsMeasuredDuration verifies that the
+// service time the scaler measured is published to the caller.
+func TestAgilePoolServiceTimeGetterReportsMeasuredDuration(t *testing.T) {
+	pool := agilepool.NewPool(agilepool.NewConfig(agilepool.WithWorkerNumCapacity(2)))
+	defer pool.Close()
+
+	pool.Submit(agilepool.TaskFunc(func() error {
+		time.Sleep(20 * time.Millisecond)
+		return nil
+	}))
+	pool.Wait()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if pool.GetServiceTime() > 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	got := pool.GetServiceTime()
+	if got < 10*time.Millisecond || got > 2*time.Second {
+		t.Fatalf("service time = %v, want a duration around 20ms", got)
 	}
 }

@@ -38,7 +38,7 @@
 - **Graceful shutdown** — `Wait` blocks until all in-flight tasks complete; `Close` stops new submissions.
 - **Custom logger** — plug any `Printf`/`Println` implementation (e.g. `zap.SugaredLogger`).
 - **Lifecycle hooks** — `hook.NewHooks()` dispatches Submitted / Enqueued / Started / Completed / PoolClosed callbacks, with an optional Rejected extension; panicking callbacks are isolated and logged.
-- **Prometheus metrics** — the optional `metrics` package exposes fourteen pool statistics in text format 0.0.4, including the scaler's internal target and the raw Little's law demand for external autoscaling.
+- **Prometheus metrics** — the optional `metrics` package exposes seventeen pool statistics in text format 0.0.4, including the scaler's internal target, the raw Little's law demand and the occupancy-based instant demand for external autoscaling.
 
 ## Installation
 
@@ -376,7 +376,7 @@ pool.SetHook(h)
 
 ## Prometheus metrics
 
-The optional `metrics` package exposes fourteen pool statistics using Prometheus text
+The optional `metrics` package exposes seventeen pool statistics using Prometheus text
 format 0.0.4. Task counters live in an opt-in `Collector` with no additional dependencies.
 Register its callbacks alongside your own hooks before the first submission:
 
@@ -408,6 +408,8 @@ The example uses NONBLOCK and returns 503 for rejected tasks, 202 for accepted t
 | `agilepool_workers_target` | gauge | Workers the adaptive scaler wants this pool to have, clamped to the backlog and the worker capacity. |
 | `agilepool_workers_demand` | gauge | Internal worker target before the capacity clamp; includes the running, saturation and queue-pressure floors. |
 | `agilepool_workers_demand_littlelaw` | gauge | Unrounded per-pod `arrivalRate × serviceTime / targetUtilization`, with no running, saturation, queue/backlog or capacity floor. Zero until a service-time measurement exists. |
+| `agilepool_workers_demand_instant` | gauge | Occupancy-based per-pod demand: `executingTasks / targetUtilization + queuedTasks × serviceTime / demandHorizon`. Built from live counters, so it keeps a resolution of one concurrent task instead of the arrival-rate quantization of the sampling window. |
+| `agilepool_service_time_seconds` | gauge | Median duration of the recently finished tasks, in seconds. Zero until the pool has finished a task. |
 | `agilepool_workers_saturated` | gauge | 1 when the scaler demand exceeds the worker capacity, 0 otherwise. |
 | `agilepool_workers_idle` | gauge | Workers parked for reuse: the idle container plus warm workers on the wake channel. A warm worker is counted here and in `workers_running`. |
 | `agilepool_workers_created_total` | counter | Lifetime worker struct allocations, not goroutine starts. |
@@ -415,6 +417,7 @@ The example uses NONBLOCK and returns 503 for rejected tasks, 202 for accepted t
 | `agilepool_tasks_completed_total` | counter | Observed tasks whose worker handling finished, including recovered panics and cancellation skips; not a success count. |
 | `agilepool_tasks_rejected_total` | counter | Observed non-nil tasks refused before acceptance: closed pool, NONBLOCK saturation, or cancellation (including an already-cancelled `SubmitCtx`). |
 | `agilepool_tasks_queued` | gauge | Handoff shards plus overflow buffer; excludes blocked submitters and batches already fetched by workers. |
+| `agilepool_tasks_executing` | gauge | Tasks currently running inside a worker; excludes workers that are fetching a task and the warm workers parked on the wake channel. |
 | `agilepool_task_queue_capacity` | gauge | Configured handoff capacity; excludes overflow capacity and extra slots from shard rounding. |
 | `agilepool_worker_capacity` | gauge | Configured maximum running workers. |
 | `agilepool_tasks_pending` | gauge | Unfinished tasks, including queued, executing, prefetched, and blocked submissions. |
@@ -469,6 +472,40 @@ for upstream, collector-disabled, and collector-enabled measurements.
 
 ## Autoscaling with KEDA
 
+### Two external demand signals
+
+The pool publishes two external demand gauges, and they answer different questions.
+
+**Default recommendation: scale on `agilepool_workers_demand_instant`.** It is
+built from live counters, so it works at any request rate and reacts to bursts
+immediately. Keep `agilepool_workers_demand_littlelaw` for dashboards and
+backward compatibility.
+
+| Gauge | Formula | Use it when |
+| --- | --- | --- |
+| `agilepool_workers_demand_instant` | `executingTasks / targetUtilization + queuedTasks × serviceTime / demandHorizon` | **Recommended.** Any request rate, especially pods serving fewer than ten requests per second, or when the arrival rate must not be quantized. |
+| `agilepool_workers_demand_littlelaw` | `arrivalRate × serviceTime / targetUtilization` | The arrival rate is high enough to be measured accurately (roughly ten requests per second per pod and above), or you already consume this gauge. |
+
+The Little's law gauge derives the arrival rate from task counts sampled once per
+`statsSamplePeriod` (100 ms by default) and reduced to the median of the last
+`statsWindowSize` windows. With that default the rate is quantized to ten
+requests per second: a pod serving twelve requests per second reports ten, and
+a pod serving four reports zero — no demand at all, so an autoscaler never
+scales it out. The instant gauge does not estimate an arrival rate at all. It
+reads the live number of running tasks and the live queue depth, so its
+resolution is one concurrent task and it reacts to a burst as soon as the
+submissions are queued.
+
+The instant gauge is also the one to watch when the pool is saturated: the
+Little's law gauge only sees the arrival rate the pool *accepts*, while the
+queued term of the instant gauge grows with the backlog. Its cost is that it
+is an instantaneous value, so pair it with the usual HPA/KEDA stabilization
+windows.
+
+`WithDemandHorizon(d)` sets the time the instant demand aims to spend clearing
+the queued tasks; the default is one second. It is a policy parameter, not a
+sampling window, and it does not affect the pool's own worker target.
+
 The pool publishes its raw Little's law demand through
 `GetScalerLittleLawDemand()` and the metrics endpoint. KEDA's built-in
 `metrics-api` scaler reads it straight from the pod endpoints — no Prometheus
@@ -517,6 +554,16 @@ spec:
         aggregationType: sum
         targetValue: "4"
 ```
+
+For the recommended signal, point `valueLocation` at the occupancy-based gauge
+instead — nothing else changes:
+
+```yaml
+        valueLocation: agilepool_workers_demand_instant
+```
+
+A ready-to-apply ScaledObject for it lives in
+[example/keda_example/scaledobject-workers-instant.yaml](example/keda_example/scaledobject-workers-instant.yaml).
 
 `targetValue` is the concurrency budget of one pod: how many workers a pod
 should carry before another pod is added. With the raw gauge it is a policy

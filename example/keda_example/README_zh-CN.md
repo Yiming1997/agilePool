@@ -102,7 +102,8 @@ kubectl -n default run load --rm -it --image=curlimages/curl --restart=Never -- 
 
 | 指标 | 单位 | 什么时候用 |
 | --- | --- | --- |
-| `agilepool_workers_demand_littlelaw` | 并发度（浮点） | **推荐**。原始 `到达率 × 服务时长 / 目标利用率`，不取整，不含 running、饱和、队列/积压或容量下限 |
+| `agilepool_workers_demand_littlelaw` | 并发度（浮点） | **推荐（高流量 Pod）**。原始 `到达率 × 服务时长 / 目标利用率`，不取整，不含 running、饱和、队列/积压或容量下限 |
+| `agilepool_workers_demand_instant` | 并发度（浮点） | **推荐（低流量 Pod）**。`执行中任务数 / 目标利用率 + 排队任务数 × 服务时长 / 需求时间窗`，由实时计数器算出，不受采样窗口对到达率的量化影响 |
 | `agilepool_workers_target` | 并发度 | 任何 agilePool v2 版本都能用。受上限截断，扩容步长被量化成 `capacity / budget` |
 | `agilepool_workers_demand` | 并发度 | 旧的内部目标。包含池自己的饱和、running-worker 和队列压力下限，适合兼容/调试，不适合作为外部每 Pod 预算的输入 |
 | `agilepool_tasks_queued` | 任务数 | 粗粒度兜底。单位是任务数，同样的 budget 在 1ms 和 100ms 的任务下含义完全不同 |
@@ -113,6 +114,16 @@ kubectl -n default run load --rm -it --image=curlimages/curl --restart=Never -- 
 running、饱和和队列压力下限以及整数取整。这些下限对单个池内部定容有用，但
 跨 Pod 求和后，可能让 KEDA 把积压除以每 Pod 预算。原始 gauge 不受内部扩缩模式
 影响；`WithLittleLawScaling()` 仍是默认值，用于保持内部 worker 定容一致。
+
+Little 定律 gauge 的到达率来自「每 `statsSamplePeriod`（默认 100ms）采样一次
+的任务计数，再取最近 `statsWindowSize` 个窗口的中位数」，因此到达率被量化到
+每秒十个请求：单 Pod 实际每秒 12 个请求会报成 10，每秒 4 个直接报 0——完全
+没有需求，外部扩缩容永远不会把它扩出去。instant gauge 不估计到达率，直接读
+「执行中的任务数」和「排队任务数」，分辨率是一个并发任务，突发流量在提交进
+队列的瞬间就能反映出来。`scaledobject-workers-instant.yaml` 是对应的接线示例。
+
+instant 值是瞬时值，所以缩容稳定窗口仍然要保留——它是防止突发变成抖动循环的
+关键。
 
 旧版本示例使用 `workers_demand`。保留它用于兼容和看板，但外部自动扩缩容应
 指向 `workers_demand_littlelaw`。
