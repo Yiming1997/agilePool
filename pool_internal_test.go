@@ -2,8 +2,10 @@ package agilepool
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -1045,8 +1047,11 @@ func TestPoolGettersAndDefaultPool(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		p.Submit(TaskFunc(func() error { return nil }))
 	}
-	if got := p.GetTaskQueueLen(); got < 1 {
-		t.Fatalf("GetTaskQueueLen() = %d, want >= 1 while the worker is busy", got)
+	// The three extra tasks may already have been picked up by a worker the
+	// submit path started, so the queue length is not stable here. The pending
+	// count is: the blocking task above is still running.
+	if got := p.GetPendingTaskCount(); got < 1 {
+		t.Fatalf("GetPendingTaskCount() = %d, want >= 1 while the worker is busy", got)
 	}
 
 	close(release)
@@ -3233,4 +3238,305 @@ func TestDemandHorizonOption(t *testing.T) {
 	if got := NewConfig(WithDemandHorizon(2 * time.Second)).demandHorizon; got != 2*time.Second {
 		t.Fatalf("demand horizon = %v, want 2s", got)
 	}
+}
+
+// ==================== defensive paths and option coverage ====================
+
+// TestWarmIdleAndBurstOptionsApply verifies that the warm-standby and burst
+// options reach the configuration.
+func TestWarmIdleAndBurstOptionsApply(t *testing.T) {
+	c := NewConfig(
+		WithWarmIdleWorkers(7),
+		WithWarmIdleTimeout(2*time.Second),
+		WithBurstSpawnLimit(11),
+	)
+	if c.warmIdleWorkers != 7 {
+		t.Fatalf("warm idle workers = %d, want 7", c.warmIdleWorkers)
+	}
+	if c.warmIdleTimeout != 2*time.Second {
+		t.Fatalf("warm idle timeout = %v, want 2s", c.warmIdleTimeout)
+	}
+	if c.burstSpawnLimit != 11 {
+		t.Fatalf("burst spawn limit = %d, want 11", c.burstSpawnLimit)
+	}
+
+	invalid := NewConfig(
+		WithWarmIdleTimeout(0),
+		WithBurstSpawnLimit(-5),
+	)
+	if invalid.warmIdleTimeout != defaultWarmIdleTimeout {
+		t.Fatalf("a non-positive warm idle timeout must be ignored, got %v", invalid.warmIdleTimeout)
+	}
+	// A non-positive burst limit disables the submit path, so it is stored as
+	// given instead of falling back to the default.
+	if invalid.burstSpawnLimit != -5 {
+		t.Fatalf("burst spawn limit = %d, want -5", invalid.burstSpawnLimit)
+	}
+}
+
+// TestInstantDemandFallsBackToFullUtilization verifies the defensive branch of
+// the instant demand: a target utilization outside (0, 1] is treated as 1, so
+// the demand equals the running concurrency.
+func TestInstantDemandFallsBackToFullUtilization(t *testing.T) {
+	for _, utilization := range []float64{0, -0.5, 2} {
+		p := &Pool{config: &Config{targetUtilization: utilization}}
+		if got := p.instantDemand(0, 0, 4); got != 4 {
+			t.Fatalf("instant demand with utilization %v = %v, want 4", utilization, got)
+		}
+	}
+}
+
+// TestLittleLawGuardsInvalidConfiguration verifies the defensive branches of
+// the Little's law helpers: a non-positive sampling window yields no demand
+// and keeps the running count, and an out-of-range utilization is treated
+// as 1.
+func TestLittleLawGuardsInvalidConfiguration(t *testing.T) {
+	p := &Pool{config: &Config{
+		statsSamplePeriod: 0,
+		targetUtilization: defaultTargetUtilization,
+	}}
+	if got := p.littleLawRawTarget(10, time.Millisecond); got != 0 {
+		t.Fatalf("little law demand with a zero sampling window = %v, want 0", got)
+	}
+	if got := p.littleLawTarget(10, time.Millisecond, 3, 5); got != 3 {
+		t.Fatalf("little law target with a zero sampling window = %d, want the running count", got)
+	}
+
+	q := &Pool{config: &Config{
+		statsSamplePeriod: defaultStatsSamplePeriod,
+		targetUtilization: 2,
+	}}
+	want := 10 / q.config.statsSamplePeriod.Seconds() * 0.001
+	if got := q.littleLawRawTarget(10, time.Millisecond); math.Abs(got-want) > 1e-9 {
+		t.Fatalf("little law demand with an invalid utilization = %v, want %v", got, want)
+	}
+}
+
+// TestBacklogExceedsWorkforceReportsWaitingWork verifies the helper that tells
+// whether work is waiting for a worker.
+func TestBacklogExceedsWorkforceReportsWaitingWork(t *testing.T) {
+	p := NewPool(NewConfig(
+		WithWorkerNumCapacity(1),
+		WithTaskQueueSize(8),
+	))
+	defer p.Close()
+
+	if p.backlogExceedsWorkforce() {
+		t.Fatal("an idle pool has no backlog")
+	}
+
+	release := make(chan struct{})
+	started := make(chan struct{})
+	p.Submit(TaskFunc(func() error {
+		close(started)
+		<-release
+		return nil
+	}))
+	<-started
+	if p.backlogExceedsWorkforce() {
+		t.Fatal("a task that is running is not a backlog")
+	}
+
+	p.Submit(TaskFunc(func() error {
+		<-release
+		return nil
+	}))
+	waitFor(t, 2*time.Second, func() bool { return p.GetQueuedTaskCount() == 1 }, "the second task did not queue")
+	if !p.backlogExceedsWorkforce() {
+		t.Fatal("a queued task must be reported as a backlog")
+	}
+
+	close(release)
+	p.Wait()
+}
+
+// coverageCustomTask is a Task implementation from inside the package, used
+// to check that the nil-task detection does not mistake it for a nil task.
+type coverageCustomTask struct{ ran bool }
+
+func (t *coverageCustomTask) process() { t.ran = true }
+
+// TestIsNilTaskAcceptsCustomImplementation verifies that a task implemented
+// inside the package is not reported as nil.
+func TestIsNilTaskAcceptsCustomImplementation(t *testing.T) {
+	task := &coverageCustomTask{}
+	if isNilTask(task) {
+		t.Fatal("a custom task implementation must not be reported as nil")
+	}
+}
+
+// TestSignalWarmWithoutWarmChannel verifies that the wake signal is a no-op
+// when the pool keeps no warm standby workers.
+func TestSignalWarmWithoutWarmChannel(t *testing.T) {
+	p := NewPool(NewConfig(WithWarmIdleWorkers(0)))
+	defer p.Close()
+	if p.warmCh != nil {
+		t.Fatal("a pool without warm workers must not have a wake channel")
+	}
+	p.signalWarm()
+}
+
+// TestDefaultPoolIsClearedOnClose verifies that a closed pool is no longer the
+// package-level default pool.
+func TestDefaultPoolIsClearedOnClose(t *testing.T) {
+	p := NewPool(NewConfig())
+	if GetDefaultPool() != p {
+		t.Fatalf("GetDefaultPool() = %p, want %p", GetDefaultPool(), p)
+	}
+	p.Close()
+	p.Wait()
+	if GetDefaultPool() != nil {
+		t.Fatal("a closed pool must not be the default pool")
+	}
+}
+
+// TestWorkerRunWithNilTask verifies that a worker handed a nil task does not
+// execute anything and parks itself instead.
+func TestWorkerRunWithNilTask(t *testing.T) {
+	p := NewPool(NewConfig(WithWarmIdleWorkers(0)))
+	defer p.Close()
+	w := newWorker(p)
+	w.run(nil)
+	if got := p.GetIdleWorkerCount(); got != 1 {
+		t.Fatalf("idle workers = %d after a nil task, want 1", got)
+	}
+}
+
+// TestNextShardTaskSkipsNilTask verifies that a nil task left in a handoff
+// shard is skipped instead of handed to a worker.
+func TestNextShardTaskSkipsNilTask(t *testing.T) {
+	p := NewPool(NewConfig(WithTaskQueueSize(4)))
+	defer p.Close()
+	p.taskQueues[0] <- nil
+	w := newWorker(p)
+	if task, ok := w.nextShardTask(); ok {
+		t.Fatalf("nextShardTask returned %v, want no task", task)
+	}
+}
+
+// TestStackTraceHelpersHandleMissingSource verifies the defensive paths of the
+// stack-trace helpers.
+func TestStackTraceHelpersHandleMissingSource(t *testing.T) {
+	if got := function(0); got != "unknown" {
+		t.Fatalf("function(0) = %q, want %q", got, "unknown")
+	}
+	missing := filepath.Join(t.TempDir(), "missing.go")
+	if _, err := readNthLine(missing, 1); err == nil {
+		t.Fatal("reading a missing file must fail")
+	}
+}
+
+// TestDefaultBackOffStrategyClampsToMax verifies that the default backoff
+// never exceeds the maximum, including when the multiplication overflows.
+func TestDefaultBackOffStrategyClampsToMax(t *testing.T) {
+	if got := defaultBackOffStrategy(time.Second, 100*time.Millisecond, 10); got != 100*time.Millisecond {
+		t.Fatalf("backoff = %v, want the maximum", got)
+	}
+	if got := defaultBackOffStrategy(math.MaxInt64, time.Second, 1); got != time.Second {
+		t.Fatalf("overflowing backoff = %v, want the maximum", got)
+	}
+}
+
+// TestTaskWithRetryStopsAfterSuccess verifies that the retry loop ends as
+// soon as an attempt succeeds.
+func TestTaskWithRetryStopsAfterSuccess(t *testing.T) {
+	var calls atomic.Int64
+	task := &TaskWithRetry{
+		MinBackOff: time.Millisecond,
+		MaxBackOff: time.Millisecond,
+		RetryNum:   3,
+		Task: func() error {
+			if calls.Add(1) == 1 {
+				return errors.New("first attempt fails")
+			}
+			return nil
+		},
+	}
+	task.process()
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("the task ran %d times, want 2", got)
+	}
+}
+
+// TestChunkedTaskBufferDrainsSingleChunk verifies that a buffer holding
+// exactly one chunk is drained completely, including the chunk transition at
+// its end.
+func TestChunkedTaskBufferDrainsSingleChunk(t *testing.T) {
+	buffer := newChunkedTaskBuffer()
+	fillTaskBuffer(t, buffer, 0, taskChunkSize)
+	tasks := drainTaskBuffer(buffer)
+	if len(tasks) != taskChunkSize {
+		t.Fatalf("drained %d tasks, want %d", len(tasks), taskChunkSize)
+	}
+}
+
+// TestSpinLockSlowPathUnderContention verifies that a waiter that cannot take
+// the lock immediately falls back to the backing-off path.
+func TestSpinLockSlowPathUnderContention(t *testing.T) {
+	lock := newSpinLock()
+	lock.Lock()
+
+	acquired := make(chan struct{})
+	go func() {
+		lock.Lock()
+		close(acquired)
+		lock.Unlock()
+	}()
+
+	// Hold the lock long enough for the fast path to give up.
+	time.Sleep(2 * time.Millisecond)
+	lock.Unlock()
+
+	select {
+	case <-acquired:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the waiting goroutine never acquired the lock")
+	}
+}
+
+// TestScaleIfNeededAppliesQueuePressureFloor verifies the queue-pressure floor:
+// a pool that already runs at half its capacity and still has work waiting
+// asks for more workers than it runs.
+func TestScaleIfNeededAppliesQueuePressureFloor(t *testing.T) {
+	p := NewPool(NewConfig(
+		WithWorkerNumCapacity(2),
+		WithTaskQueueSize(64),
+		// Keep the scaler out of the way so the state below is the one the
+		// manual tick sees.
+		WithScalerPeriod(time.Hour),
+		WithSubmitDrivenGrowth(false),
+	))
+	defer p.Close()
+
+	// A finished task gives the scaler a service-time measurement.
+	p.Submit(TaskFunc(func() error {
+		time.Sleep(2 * time.Millisecond)
+		return nil
+	}))
+	p.Wait()
+	if p.measureServiceTime() <= 0 {
+		t.Fatal("the pool did not measure a service time")
+	}
+
+	release := make(chan struct{})
+	started := make(chan struct{})
+	p.Submit(TaskFunc(func() error {
+		close(started)
+		<-release
+		return nil
+	}))
+	<-started
+	p.Submit(TaskFunc(func() error {
+		<-release
+		return nil
+	}))
+	waitFor(t, 2*time.Second, func() bool { return p.GetQueuedTaskCount() == 1 }, "the second task did not queue")
+
+	p.scaleIfNeeded()
+	if got := p.GetScalerTarget(); got < 2 {
+		t.Fatalf("scaler target = %d, want the queue-pressure floor above the running count", got)
+	}
+
+	close(release)
+	p.Wait()
 }
