@@ -16,7 +16,11 @@ grows and shrinks itself from measured rates. Key traits, as implemented today:
   `GetScalerDemand()`; both are internal worker-sizing decisions that still include the
   running/saturation/queue floors. `GetScalerLittleLawDemand()` and the
   `agilepool_workers_demand_littlelaw` gauge publish the raw, unrounded per-pod
-  `arrivalRate * serviceTime / targetUtilization` value for external autoscalers.
+  `arrivalRate * serviceTime / targetUtilization` value for external autoscalers;
+  `GetScalerInstantDemand()` and `agilepool_workers_demand_instant` publish the
+  occupancy-based alternative (`executingTasks / targetUtilization + queuedTasks × serviceTime /
+  demandHorizon`), which does not inherit the arrival-rate quantization of the sampling window and
+  is the recommended external signal.
   **Little's law is the default formula**
   (`ceil(arrivalRate × serviceTime / targetUtilization)`, raised by a saturation bump while tasks
   wait); `WithBacklogScaling()` selects the older
@@ -241,7 +245,7 @@ outstanding backlog and includes the running, saturation and queue-pressure floo
 rounding. Use it for compatibility and diagnosing the pool's own worker-sizing decision, not as a
 per-pod external autoscaling signal.
 
-`GetScalerLittleLawDemand()` is the external signal: the unrounded per-pod
+`GetScalerLittleLawDemand()` is one of the two external signals: the unrounded per-pod
 `arrivalRate * serviceTime / targetUtilization`, with no running-worker, saturation, queue/backlog
 or capacity floor. The metrics package exports it as
 `agilepool_workers_demand_littlelaw`. Sum it over ready pods and divide by the per-pod concurrency
@@ -251,7 +255,7 @@ budget deliberately leaves more headroom.
 Its arrival rate is derived from task counts sampled once per `statsSamplePeriod` (100ms by default)
 and reduced to the median of the last `statsWindowSize` windows, so the rate is quantized to ten
 requests per second: twelve rps is reported as ten, and four rps is reported as zero (no demand at
-all). `GetScalerInstantDemand()` is the alternative for low-rate pods:
+all). `GetScalerInstantDemand()` is the recommended signal for low-rate pods:
 
 ```go
 demand = executingTasks / targetUtilization + queuedTasks * serviceTime / demandHorizon
@@ -264,6 +268,12 @@ task and a burst shows up as soon as the submissions are queued. The metrics pac
 clearing the queued tasks; it is a policy parameter, not a sampling window, and it never changes the
 pool's own worker target. The value is instantaneous, so keep the usual HPA/KEDA stabilization
 windows.
+
+Default recommendation: point external autoscaling at `agilepool_workers_demand_instant`
+(or `agilepool_workers_demand_littlelaw` when the per-pod request rate is high enough to be
+measured accurately). The instant gauge is also the one to watch when the pool is saturated: the
+Little's law gauge only sees the arrival rate the pool *accepts*, while the queued term of the
+instant gauge grows with the backlog.
 
 The backlog heuristics are still available with `WithBacklogScaling()` for a pool that must drain a
 queue as fast as possible rather than run at a steady duty cycle. Their target grows with the queue

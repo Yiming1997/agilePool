@@ -465,10 +465,14 @@ queued 是并发环境下的队列占用快照，不能当作全部“尚未开�
 
 池对外发布两个 demand gauge，回答的是不同的问题。
 
+**默认推荐用 `agilepool_workers_demand_instant`**：它由实时计数器算出，任何请求
+速率下都可用，突发流量也能立刻反映。`agilepool_workers_demand_littlelaw` 保留
+给看板和向后兼容。
+
 | 指标 | 公式 | 什么时候用 |
 | --- | --- | --- |
-| `agilepool_workers_demand_littlelaw` | `到达率 × 服务时长 / 目标利用率` | 单 Pod 到达率足够高（大约每秒十个请求以上），到达率能被准确测到时。 |
-| `agilepool_workers_demand_instant` | `执行中任务数 / 目标利用率 + 排队任务数 × 服务时长 / 需求时间窗` | 单 Pod 每秒请求数不高，或者不希望到达率被量化时。 |
+| `agilepool_workers_demand_instant` | `执行中任务数 / 目标利用率 + 排队任务数 × 服务时长 / 需求时间窗` | **推荐**。任何请求速率都适用，尤其是单 Pod 每秒请求数低于十个、或者不希望到达率被量化时。 |
+| `agilepool_workers_demand_littlelaw` | `到达率 × 服务时长 / 目标利用率` | 到达率足够高、能被准确测到时（大约每秒十个请求以上），或者你已经在用这个指标。 |
 
 Little 定律 gauge 的到达率来自「每 `statsSamplePeriod`（默认 100ms）采样一次
 的任务计数，再取最近 `statsWindowSize` 个窗口的中位数」。用默认配置时，到达率
@@ -529,6 +533,15 @@ spec:
         aggregationType: sum
         targetValue: "4"
 ```
+
+用推荐的信号时，只需要把 `valueLocation` 换成基于占用率的 gauge，其他配置不变：
+
+```yaml
+        valueLocation: agilepool_workers_demand_instant
+```
+
+可直接应用的 ScaledObject 示例在
+[example/keda_example/scaledobject-workers-instant.yaml](example/keda_example/scaledobject-workers-instant.yaml)。
 
 `targetValue` 是单个 Pod 的并发预算：一个 Pod 扛多少并发之后再加一个 Pod。
 使用原始 Little 定律 gauge 后，它是策略选择而不是规避截断的手段：

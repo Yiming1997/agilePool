@@ -476,10 +476,15 @@ for upstream, collector-disabled, and collector-enabled measurements.
 
 The pool publishes two external demand gauges, and they answer different questions.
 
+**Default recommendation: scale on `agilepool_workers_demand_instant`.** It is
+built from live counters, so it works at any request rate and reacts to bursts
+immediately. Keep `agilepool_workers_demand_littlelaw` for dashboards and
+backward compatibility.
+
 | Gauge | Formula | Use it when |
 | --- | --- | --- |
-| `agilepool_workers_demand_littlelaw` | `arrivalRate × serviceTime / targetUtilization` | The arrival rate is high enough to be measured accurately (roughly ten requests per second per pod and above). |
-| `agilepool_workers_demand_instant` | `executingTasks / targetUtilization + queuedTasks × serviceTime / demandHorizon` | The pod serves few requests per second, or the arrival rate must not be quantized. |
+| `agilepool_workers_demand_instant` | `executingTasks / targetUtilization + queuedTasks × serviceTime / demandHorizon` | **Recommended.** Any request rate, especially pods serving fewer than ten requests per second, or when the arrival rate must not be quantized. |
+| `agilepool_workers_demand_littlelaw` | `arrivalRate × serviceTime / targetUtilization` | The arrival rate is high enough to be measured accurately (roughly ten requests per second per pod and above), or you already consume this gauge. |
 
 The Little's law gauge derives the arrival rate from task counts sampled once per
 `statsSamplePeriod` (100 ms by default) and reduced to the median of the last
@@ -549,6 +554,16 @@ spec:
         aggregationType: sum
         targetValue: "4"
 ```
+
+For the recommended signal, point `valueLocation` at the occupancy-based gauge
+instead — nothing else changes:
+
+```yaml
+        valueLocation: agilepool_workers_demand_instant
+```
+
+A ready-to-apply ScaledObject for it lives in
+[example/keda_example/scaledobject-workers-instant.yaml](example/keda_example/scaledobject-workers-instant.yaml).
 
 `targetValue` is the concurrency budget of one pod: how many workers a pod
 should carry before another pod is added. With the raw gauge it is a policy
