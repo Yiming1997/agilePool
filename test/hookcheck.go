@@ -1,7 +1,7 @@
 package main
 
 // hookcheck.go holds the shared machinery for the hook-stability plugin
-// family (hcount/hpanic/horder/hctx/hblock/hchurn/hreenter/hclose). The
+// family (hcount/hpanic/horder/hctx/hblock/hchurn/hreenter/hclose/henqueue). The
 // plugins themselves only define a scenario: build a private pool, install
 // adversarial hooks, run tasks, then assert invariants. Everything common —
 // scenario pool construction, counting callbacks, drain/leak waiting and
@@ -9,9 +9,8 @@ package main
 //
 // Every scenario is self-contained on purpose: it creates its own pools
 // with a known capacity/queue (instead of borrowing the session --pool) so
-// invariants are deterministic (e.g. queue >= task count rules out the
-// overflow-buffer path where Enqueued is intentionally skipped) and Close
-// semantics can be exercised without disturbing other segments.
+// each plugin can control backpressure and exercise Close without disturbing
+// other segments.
 
 import (
 	"context"
@@ -113,20 +112,17 @@ func (p *panicHooks) DispatchPoolClosed(pool *agilepool.Pool) {
 	}
 }
 
-// newScenarioPool builds a small, block-mode pool with a channel queue big
-// enough to hold every task of the scenario, so accepted tasks always take
-// the direct channel path (Enqueued fires exactly once per task) and the
-// assertion surface is deterministic. Noise-free logger keeps adversarial
-// scenarios quiet.
-func newScenarioPool(capacity, queue int64) *agilepool.Pool {
-	cfg := agilepool.NewConfig(
+// newScenarioPool uses strict backpressure unless a scenario explicitly
+// opts into buffering. Keep adversarial hooks quiet with a discard logger.
+func newScenarioPool(capacity, queue int64, opts ...agilepool.ConfigOption) *agilepool.Pool {
+	opts = append([]agilepool.ConfigOption{
 		agilepool.WithWorkerNumCapacity(capacity),
 		agilepool.WithTaskQueueSize(queue),
 		agilepool.WithBlockMode(agilepool.BLOCK),
 		agilepool.WithIdleContainerType(agilepool.LinkedListType),
-		agilepool.WithCleanPeriod(100*time.Millisecond),
-	)
-	p := agilepool.NewPool(cfg)
+		agilepool.WithCleanPeriod(100 * time.Millisecond),
+	}, opts...)
+	p := agilepool.NewPool(agilepool.NewConfig(opts...))
 	p.SetLogger(discardLogger{})
 	return p
 }
