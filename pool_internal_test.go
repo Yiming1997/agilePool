@@ -1398,6 +1398,38 @@ func TestRejectedHookIgnoresNilAndReportsEveryRefusedNonNilTask(t *testing.T) {
 	checkHookMetrics(t, p, h, 2, 2, 3, 0, 0)
 }
 
+func TestTrySubmitRejectsWhenOverflowBufferIsFull(t *testing.T) {
+	h := &rejectionObserver{}
+	p, unblock := blockedObservedPool(t, BLOCK, h)
+	noop := NewTask(func() error { return nil })
+
+	// Fill the handoff slot and all but the last overflow slot.
+	for i := 0; i < maxChunkLen; i++ {
+		p.Submit(noop)
+	}
+	if !p.TrySubmit(noop) {
+		t.Fatal("TrySubmit rejected the last available overflow slot")
+	}
+
+	// Keep the only worker blocked until TrySubmit reports saturation.
+	returned := make(chan bool, 1)
+	go func() { returned <- p.TrySubmit(noop) }()
+	select {
+	case ok := <-returned:
+		if ok {
+			t.Fatal("TrySubmit accepted a task with a full overflow buffer")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("TrySubmit waited for queue space with a full overflow buffer")
+	}
+
+	const accepted = maxChunkLen + 2 // one running, one in the handoff queue
+	checkHookMetrics(t, p, h, accepted, 0, 1, accepted, accepted-1)
+	unblock()
+	p.Wait()
+	checkHookMetrics(t, p, h, accepted, accepted, 1, 0, 0)
+}
+
 func TestRejectedHookBufferClosed(t *testing.T) {
 	h := &rejectionObserver{}
 	p, unblock := blockedObservedPool(t, BLOCK, h)
@@ -1441,7 +1473,7 @@ func TestRejectedHookSaturatedBufferWait(t *testing.T) {
 			defer cancel()
 			ctx := &admissionWaitContext{Context: underlying, waiting: make(chan struct{})}
 			returned := make(chan bool, 1)
-			go func() { returned <- p.submit(ctx, noop, false) }()
+			go func() { returned <- p.submit(ctx, noop, true) }()
 			select {
 			case <-ctx.waiting:
 			case <-time.After(5 * time.Second):
