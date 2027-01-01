@@ -1032,6 +1032,51 @@ func TestSubmitDrivenGrowthFansOutOutOfTheScaler(t *testing.T) {
 	}
 }
 
+// TestNonBlockColdStart keeps the first scaler tick out of the test. An
+// accepted task on an empty NONBLOCK pool needs a worker on the submit path.
+func TestNonBlockColdStart(t *testing.T) {
+	for _, method := range []string{"Submit", "SubmitCtx", "SubmitBefore", "TrySubmit"} {
+		t.Run(method, func(t *testing.T) {
+			p := agilepool.NewPool(agilepool.NewConfig(
+				agilepool.WithBlockMode(agilepool.NONBLOCK),
+				agilepool.WithWorkerNumCapacity(1),
+				agilepool.WithTaskQueueSize(1),
+				agilepool.WithWarmIdleWorkers(0),
+				agilepool.WithScalerPeriod(5*time.Second),
+			))
+			defer p.Close()
+
+			var ran atomic.Int64
+			task := agilepool.TaskFunc(func() error {
+				ran.Add(1)
+				return nil
+			})
+			switch method {
+			case "Submit":
+				p.Submit(task)
+			case "SubmitCtx":
+				p.SubmitCtx(context.Background(), task)
+			case "SubmitBefore":
+				p.SubmitBefore(task, 2*time.Second)
+			case "TrySubmit":
+				if !p.TrySubmit(task) {
+					t.Fatal("empty pool rejected the first task")
+				}
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if err := p.WaitContext(ctx); err != nil {
+				t.Fatalf("first task did not drain before the scaler tick: %v (queued=%d, workers created=%d)",
+					err, p.GetQueuedTaskCount(), p.GetWorkerCreateCount())
+			}
+			if got := ran.Load(); got != 1 {
+				t.Fatalf("first task ran %d times, want 1", got)
+			}
+		})
+	}
+}
+
 // TestSubmitDrivenGrowthCanBeDisabled checks the option restores the
 // scaler-only behaviour: same burst, but the worker count stays near the
 // cold-start one instead of fanning out to every queued task.
